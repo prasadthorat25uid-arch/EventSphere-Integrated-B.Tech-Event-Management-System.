@@ -30,6 +30,7 @@ import { ExperiencesPanel } from './admin/ExperiencesPanel';
 import { RegistrationApprovalPanel } from './admin/RegistrationApprovalPanel';
 import { SmsSettingsPanel } from './admin/SmsSettingsPanel';
 import { CertificateDesignStudio } from './admin/CertificateDesignStudio';
+import { ManualCertificatesPanel } from './admin/ManualCertificatesPanel';
 import { CoordinatorPortal } from './CoordinatorPortal';
 
 export type AdminTab =
@@ -68,6 +69,7 @@ export const AdminDashboard: React.FC<{ initialTab?: AdminTab }> = ({ initialTab
   const [clubs, setClubs] = useState<Club[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
   const [loading, setLoading] = useState(true);
+  const [certMode, setCertMode] = useState<'manual' | 'studio'>('manual');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   useEffect(() => {
@@ -213,7 +215,23 @@ export const AdminDashboard: React.FC<{ initialTab?: AdminTab }> = ({ initialTab
               {tab === 'registrations' && <RegistrationApprovalPanel events={events} toast={toast} />}
               {tab === 'attendance' && <CoordinatorPortal />}
               {tab === 'post_event' && <PostEventPanel events={events} onRefreshEvents={loadAll} toast={toast} />}
-              {tab === 'certificates' && isAdmin && <CertificateDesignStudio events={events} onRefreshEvents={loadAll} toast={toast} />}
+              {tab === 'certificates' && isAdmin && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={() => setCertMode('manual')} className={certMode === 'manual' ? 'su-btn-primary text-xs' : 'su-btn-secondary text-xs'}>
+                      Manual Certificate Management (PDF + WhatsApp)
+                    </button>
+                    <button onClick={() => setCertMode('studio')} className={certMode === 'studio' ? 'su-btn-primary text-xs' : 'su-btn-secondary text-xs'}>
+                      Certificate Design Studio
+                    </button>
+                  </div>
+                  {certMode === 'manual' ? (
+                    <ManualCertificatesPanel events={events} toast={toast} />
+                  ) : (
+                    <CertificateDesignStudio events={events} onRefreshEvents={loadAll} toast={toast} />
+                  )}
+                </div>
+              )}
               {tab === 'experiences' && isAdmin && <ExperiencesPanel toast={toast} />}
               {tab === 'coordinators' && isAdmin && <CoordinatorsPanel events={events} toast={toast} />}
               {tab === 'notifications' && isHodSuperAdmin && <SmsSettingsPanel toast={toast} />}

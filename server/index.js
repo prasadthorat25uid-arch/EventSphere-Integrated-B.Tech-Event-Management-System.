@@ -28,11 +28,17 @@ import JSZip from 'jszip';
 import {
   uploadProfilePhoto,
   uploadParticipationPhoto,
+  uploadEventPoster,
+  uploadFeedbackPhoto,
+  uploadManualCertificatePdf,
   uploadCertificateFile,
   uploadTemplateFile,
   uploadStudioAsset,
+  saveStructuredFile,
+  resolveStructuredFile,
   safeUploadPath,
 } from './uploads.js';
+import { generateAndStoreEventPass } from './passPdf.js';
 import {
   generateCertificatePdfBytes,
   buildCertificateFilename,
@@ -61,7 +67,105 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Helper: sanitize user object
+function buildWhatsAppPassMessage({ studentName, eventTitle, eventDate, startTime, endTime, venue, department, prn, passId, passLink }) {
+  return [
+    `Hello ${studentName},`,
+    '',
+    `Congratulations! Your registration for ${eventTitle} at Sanjivani University has been approved.`,
+    '',
+    'Your official event pass is ready.',
+    '',
+    'Event Details:',
+    '',
+    `Event: ${eventTitle}`,
+    '',
+    `Date: ${eventDate}`,
+    '',
+    `Time: ${startTime} - ${endTime}`,
+    '',
+    `Venue: ${venue}`,
+    '',
+    `Department: ${department || 'College of Engineering'}`,
+    '',
+    `PRN: ${prn}`,
+    '',
+    `Pass ID: ${passId}`,
+    '',
+    'Your event pass and QR code:',
+    '',
+    passLink,
+    '',
+    'Please keep your QR event pass ready for entry verification.',
+    '',
+    'We look forward to your participation!',
+    '',
+    'Regards,',
+    'EventSphere - Sanjivani University',
+  ].join('\n');
+}
+
+function buildWhatsAppCertMessage({ studentName, eventTitle, prn, certLink }) {
+  return [
+    `Hello ${studentName},`,
+    '',
+    'Congratulations!',
+    '',
+    `You have successfully completed ${eventTitle}, organized by Sanjivani University.`,
+    '',
+    'Your post-event feedback has been reviewed and approved.',
+    '',
+    'Your participation status has been updated to:',
+    '',
+    'SUCCESSFULLY COMPLETED',
+    '',
+    'Your personalized participation certificate is ready.',
+    '',
+    `Event: ${eventTitle}`,
+    '',
+    `Student Name: ${studentName}`,
+    '',
+    `PRN: ${prn}`,
+    '',
+    'Certificate:',
+    '',
+    certLink,
+    '',
+    'Thank you for your participation.',
+    '',
+    'Regards,',
+    'EventSphere - Sanjivani University',
+  ].join('\n');
+}
+
+function makeSignedFileToken(purpose, id, ttlSeconds = 60 * 60 * 24 * 30) {
+  return signShortToken({ purpose, id: String(id) }, ttlSeconds);
+}
+
+function normalizeWaPhone(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10) return `91${digits}`;
+  if (digits.length === 12 && digits.startsWith('91')) return digits;
+  return digits;
+}
+
+function canAccessPrivateFile(req, expectedPurpose, expectedId) {
+  const qTok = String(req.query?.t || '').trim();
+  if (qTok) {
+    const p = verifyToken(qTok);
+    if (p && p.purpose === expectedPurpose && String(p.id) === String(expectedId)) return true;
+  }
+  const authTok = extractToken(req) || parseCookieToken(req);
+  if (authTok) {
+    const p = verifyToken(authTok);
+    if (p?.sub && p.purpose !== 'hod_reauth') {
+      const u = getUserById(p.sub);
+      if (u && u.is_active && ['admin', 'coordinator'].includes(u.role)) return true;
+    }
+  }
+  return false;
+}
+
+// Serve uploaded event posters/assets safely (legacy path retained)
 function formatUser(row) {
   if (!row) return null;
   return {
@@ -1101,6 +1205,11 @@ app.post('/api/registrations/direct', async (req, res) => {
       error: `Registration is currently closed for "${event.title}" (status: ${lc.replace(/_/g, ' ')}).`,
     });
   }
+  if (event.registration_start_date && new Date(`${event.registration_start_date}T00:00:00`).getTime() > Date.now()) {
+    return res.status(400).json({
+      error: `Registration for "${event.title}" opens on ${event.registration_start_date}.`,
+    });
+  }
   if (event.registration_deadline && new Date(`${event.registration_deadline}T23:59:59`).getTime() < Date.now()) {
     return res.status(400).json({
       error: `Registration deadline (${event.registration_deadline}) has passed for "${event.title}".`,
@@ -1115,16 +1224,17 @@ app.post('/api/registrations/direct', async (req, res) => {
     });
   }
   if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
+  if (!email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+    return res.status(400).json({ error: 'Valid Email Address is required.' });
+  }
   if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
   if (!branch?.trim()) return res.status(400).json({ error: 'Branch is required.' });
   if (!mobile?.trim() || !/^\d{10}$/.test(String(mobile).trim())) {
-    return res.status(400).json({ error: 'Valid 10-digit Mobile Number is required.' });
+    return res.status(400).json({ error: 'Valid 10-digit Mobile / WhatsApp Number is required.' });
   }
 
   const cleanPrn = String(prn_number).trim().toUpperCase();
-  const cleanEmail = email?.trim()
-    ? String(email).trim().toLowerCase()
-    : `${cleanPrn.toLowerCase()}@student.local`;
+  const cleanEmail = String(email).trim().toLowerCase();
 
   const dup = db
     .prepare('SELECT id, registration_code, approval_status FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ?')
@@ -1167,17 +1277,22 @@ app.post('/api/registrations/direct', async (req, res) => {
 
   res.status(201).json({
     success: true,
-    message: 'Registration submitted successfully. Waiting for admin approval.',
+    status: 'PENDING_APPROVAL',
+    message: 'Your registration has been submitted successfully. Please wait for admin approval.',
     admin_sms_status: adminSms.status,
     sms_configured: adminSms.configured,
-    registration: db.prepare('SELECT id, registration_code, event_id, full_name, prn_number, contact_number, department, branch, academic_year, approval_status, attendance_status, created_at FROM event_registrations WHERE id = ?').get(newRegId),
+    registration: db.prepare('SELECT id, registration_code, event_id, full_name, prn_number, email, contact_number, department, branch, academic_year, approval_status, attendance_status, participation_status, created_at FROM event_registrations WHERE id = ?').get(newRegId),
   });
 });
 
-app.get('/api/admin/event-registrations', requireAuth, requireRole('admin'), (req, res) => {
+app.get('/api/admin/event-registrations', requireAuth, requireRole('admin', 'coordinator'), (req, res) => {
   const { search, event_id, approval_status, department } = req.query;
   const where = ['1=1'];
   const params = [];
+  if (req.user.role === 'coordinator') {
+    where.push('er.event_id IN (SELECT event_id FROM event_coordinators WHERE user_id = ?)');
+    params.push(req.user.id);
+  }
   if (search?.trim()) {
     const q = `%${search.trim()}%`;
     where.push('(er.full_name LIKE ? OR er.prn_number LIKE ? OR er.email LIKE ? OR e.title LIKE ? OR er.department LIKE ?)');
@@ -1196,17 +1311,46 @@ app.get('/api/admin/event-registrations', requireAuth, requireRole('admin'), (re
     params.push(department);
   }
 
+  const origin = `${req.protocol}://${req.get('host')}`;
   const rows = db
     .prepare(
-      `SELECT er.*, e.title as event_title, e.event_date, e.venue, e.category,
-              rv.full_name as reviewed_by_name
+      `SELECT er.*, e.title as event_title, e.event_date, e.start_time, e.end_time, e.venue, e.category,
+              rv.full_name as reviewed_by_name,
+              ep.status as pass_status, ep.whatsapp_status as pass_whatsapp_status,
+              ep.whatsapp_marked_sent_at as pass_whatsapp_sent_at, ep.pdf_url as stored_pass_pdf_url, ep.qr_url as stored_pass_qr_url
        FROM event_registrations er
        JOIN events e ON e.id = er.event_id
        LEFT JOIN users rv ON rv.id = er.reviewed_by
+       LEFT JOIN event_passes ep ON ep.event_registration_id = er.id
        WHERE ${where.join(' AND ')}
        ORDER BY CASE er.approval_status WHEN 'pending_approval' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, er.created_at DESC`
     )
-    .all(...params);
+    .all(...params)
+    .map((r) => {
+      if (!r.pass_id) return r;
+      const pTok = makeSignedFileToken('pass', r.pass_id);
+      const signedPdfUrl = `${origin}/api/passes/${encodeURIComponent(r.pass_id)}/pdf?t=${encodeURIComponent(pTok)}`;
+      const signedQrUrl = `${origin}/api/passes/${encodeURIComponent(r.pass_id)}/qr?t=${encodeURIComponent(pTok)}`;
+      const waMessage = buildWhatsAppPassMessage({
+        studentName: r.full_name,
+        eventTitle: r.event_title,
+        eventDate: r.event_date,
+        startTime: r.start_time,
+        endTime: r.end_time,
+        venue: r.venue,
+        department: r.department,
+        prn: r.prn_number,
+        passId: r.pass_id,
+        passLink: signedPdfUrl,
+      });
+      return {
+        ...r,
+        signed_pass_pdf_url: signedPdfUrl,
+        signed_pass_qr_url: signedQrUrl,
+        whatsapp_pass_url: `https://wa.me/${normalizeWaPhone(r.contact_number)}?text=${encodeURIComponent(waMessage)}`,
+        whatsapp_pass_message: waMessage,
+      };
+    });
 
   const summary = {
     total: db.prepare('SELECT COUNT(*) as c FROM event_registrations').get().c,
@@ -1219,83 +1363,199 @@ app.get('/api/admin/event-registrations', requireAuth, requireRole('admin'), (re
 });
 
 app.post('/api/admin/event-registrations/:id/approve', requireAuth, requireRole('admin', 'coordinator'), async (req, res) => {
-  const id = Number(req.params.id);
-  const reg = db
-    .prepare('SELECT er.*, e.title as event_title, e.event_date, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
-    .get(id);
-  if (!reg) return res.status(404).json({ error: 'Registration not found.' });
-  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
-    return res.status(403).json({ error: 'You are not assigned to this event.' });
-  }
-  if (reg.approval_status === 'approved' && reg.pass_id && reg.qr_token && !reg.qr_token.startsWith('PENDING-')) {
-    return res.json({
-      success: true,
-      alreadyApproved: true,
-      pass_id: reg.pass_id,
-      qr_token: reg.qr_token,
-      pass_sms_status: reg.pass_sms_status,
-      registration: reg,
+  try {
+    const id = Number(req.params.id);
+    const reg = db
+      .prepare('SELECT er.*, e.title as event_title, e.event_date, e.start_time, e.end_time, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
+      .get(id);
+    if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
+      return res.status(403).json({ error: 'You are not assigned to this event.' });
+    }
+    const existingPass = db.prepare('SELECT * FROM event_passes WHERE event_registration_id = ?').get(id);
+    const origin = `${req.protocol}://${req.get('host')}`;
+
+    if (reg.approval_status === 'approved' && existingPass && existingPass.status === 'ACTIVE') {
+      const pTok = makeSignedFileToken('pass', existingPass.pass_id);
+      const signedPdfUrl = `${origin}/api/passes/${encodeURIComponent(existingPass.pass_id)}/pdf?t=${encodeURIComponent(pTok)}`;
+      const waMessage = buildWhatsAppPassMessage({
+        studentName: reg.full_name, eventTitle: reg.event_title, eventDate: reg.event_date,
+        startTime: reg.start_time, endTime: reg.end_time, venue: reg.venue, department: reg.department,
+        prn: reg.prn_number, passId: existingPass.pass_id, passLink: signedPdfUrl,
+      });
+      return res.json({
+        success: true,
+        alreadyApproved: true,
+        pass_id: existingPass.pass_id,
+        qr_token: existingPass.qr_token,
+        signed_pass_pdf_url: signedPdfUrl,
+        whatsapp_status: existingPass.whatsapp_status,
+        whatsapp_url: `https://wa.me/${normalizeWaPhone(reg.contact_number)}?text=${encodeURIComponent(waMessage)}`,
+        whatsapp_message: waMessage,
+        registration: reg,
+      });
+    }
+
+    const passId = reg.pass_id || `PASS-${reg.registration_code}`;
+    const qrToken = reg.qr_token && !reg.qr_token.startsWith('PENDING-')
+      ? reg.qr_token
+      : generateQrToken(reg.event_id, reg.id);
+
+    const passAssets = await generateAndStoreEventPass({
+      event: {
+        id: reg.event_id,
+        title: reg.event_title,
+        event_date: reg.event_date,
+        start_time: reg.start_time,
+        end_time: reg.end_time,
+        venue: reg.venue,
+      },
+      registration: { ...reg, approval_status: 'APPROVED' },
+      passId,
+      qrToken,
     });
+
+    const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    db.prepare(
+      `INSERT INTO event_passes (pass_id, event_id, event_registration_id, qr_token, pdf_path, pdf_url, qr_path, qr_url, status, whatsapp_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'WHATSAPP_READY')
+       ON CONFLICT(event_registration_id) DO UPDATE SET
+         pass_id=excluded.pass_id, qr_token=excluded.qr_token, pdf_path=excluded.pdf_path,
+         pdf_url=excluded.pdf_url, qr_path=excluded.qr_path, qr_url=excluded.qr_url,
+         status='ACTIVE', whatsapp_status='WHATSAPP_READY', revoked_at=NULL, revoked_reason=''`
+    ).run(passId, reg.event_id, reg.id, qrToken, passAssets.pdfPath, passAssets.pdfUrl, passAssets.qrPath, passAssets.qrUrl);
+
+    db.prepare(
+      `UPDATE event_registrations
+       SET approval_status = 'approved', registration_status = 'confirmed',
+           pass_id = ?, qr_token = ?, pass_pdf_url = ?, pass_qr_url = ?,
+           whatsapp_pass_status = 'WHATSAPP_READY',
+           participation_status = CASE WHEN participation_status IS NULL OR participation_status = '' THEN 'REGISTERED' ELSE participation_status END,
+           reviewed_by = ?, reviewed_at = ?, review_note = ?
+       WHERE id = ?`
+    ).run(passId, qrToken, passAssets.pdfUrl, passAssets.qrUrl, req.user.id, ts, String(req.body?.note || 'Approved by admin.').trim(), id);
+
+    const pTok = makeSignedFileToken('pass', passId);
+    const signedPdfUrl = `${origin}/api/passes/${encodeURIComponent(passId)}/pdf?t=${encodeURIComponent(pTok)}`;
+    const signedQrUrl = `${origin}/api/passes/${encodeURIComponent(passId)}/qr?t=${encodeURIComponent(pTok)}`;
+    const waMessage = buildWhatsAppPassMessage({
+      studentName: reg.full_name, eventTitle: reg.event_title, eventDate: reg.event_date,
+      startTime: reg.start_time, endTime: reg.end_time, venue: reg.venue, department: reg.department,
+      prn: reg.prn_number, passId, passLink: signedPdfUrl,
+    });
+
+    recordAdminAudit(req.user, 'registration_approved_pass_generated', 'event_passes', passId, `Approved ${reg.prn_number} for ${reg.event_title} (WhatsApp Ready)`);
+
+    res.json({
+      success: true,
+      pass_id: passId,
+      qr_token: qrToken,
+      signed_pass_pdf_url: signedPdfUrl,
+      signed_pass_qr_url: signedQrUrl,
+      whatsapp_status: 'WHATSAPP_READY',
+      whatsapp_url: `https://wa.me/${normalizeWaPhone(reg.contact_number)}?text=${encodeURIComponent(waMessage)}`,
+      whatsapp_message: waMessage,
+      registration: db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(id),
+    });
+  } catch (err) {
+    console.error('Approve/Pass generation error:', err);
+    res.status(500).json({ error: err.message || 'Could not approve registration and generate pass.' });
   }
+});
 
-  const passId = reg.pass_id || `PASS-${reg.registration_code}`;
-  const qrToken = reg.qr_token && !reg.qr_token.startsWith('PENDING-')
-    ? reg.qr_token
-    : generateQrToken(reg.event_id, reg.id);
+// Private Pass PDF & QR image serving (signed token or staff auth)
+app.get('/api/passes/:passId/pdf', async (req, res) => {
+  const passId = decodeURIComponent(String(req.params.passId || ''));
+  if (!canAccessPrivateFile(req, 'pass', passId)) {
+    return res.status(401).json({ error: 'Authorized access or valid signed link required to view this event pass.' });
+  }
+  const pass = db.prepare('SELECT * FROM event_passes WHERE pass_id = ?').get(passId);
+  if (!pass) return res.status(404).json({ error: 'Event pass not found.' });
+  if (pass.status === 'REVOKED') return res.status(410).json({ error: 'This event pass has been revoked.' });
+  const rel = pass.pdf_path.replace(/^event-passes\//, '');
+  let full = resolveStructuredFile('event-passes', rel);
+  if (!full) {
+    // Re-render on ephemeral /tmp cold start if DB row exists
+    const reg = db.prepare('SELECT er.*, e.title as event_title, e.event_date, e.start_time, e.end_time, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?').get(pass.event_registration_id);
+    if (!reg) return res.status(404).json({ error: 'Pass file unavailable.' });
+    const regen = await generateAndStoreEventPass({
+      event: { id: reg.event_id, title: reg.event_title, event_date: reg.event_date, start_time: reg.start_time, end_time: reg.end_time, venue: reg.venue },
+      registration: reg, passId: pass.pass_id, qrToken: pass.qr_token,
+    });
+    full = resolveStructuredFile('event-passes', regen.pdfPath.replace(/^event-passes\//, ''));
+  }
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `inline; filename="${pass.pass_id}.pdf"`);
+  res.sendFile(full);
+});
 
-  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
-  const origin = `${req.protocol}://${req.get('host')}`;
-  const passLink = `${origin}/my-pass`;
-  const cfg = getSmsGatewayConfig();
+app.get('/api/passes/:passId/qr', async (req, res) => {
+  const passId = decodeURIComponent(String(req.params.passId || ''));
+  if (!canAccessPrivateFile(req, 'pass', passId)) {
+    return res.status(401).json({ error: 'Authorized access or valid signed link required to view this QR code.' });
+  }
+  const pass = db.prepare('SELECT * FROM event_passes WHERE pass_id = ?').get(passId);
+  if (!pass) return res.status(404).json({ error: 'Event pass not found.' });
+  const rel = pass.qr_path.replace(/^event-passes\//, '');
+  let full = resolveStructuredFile('event-passes', rel);
+  if (!full) {
+    const reg = db.prepare('SELECT er.*, e.title as event_title, e.event_date, e.start_time, e.end_time, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?').get(pass.event_registration_id);
+    if (!reg) return res.status(404).json({ error: 'QR file unavailable.' });
+    const regen = await generateAndStoreEventPass({
+      event: { id: reg.event_id, title: reg.event_title, event_date: reg.event_date, start_time: reg.start_time, end_time: reg.end_time, venue: reg.venue },
+      registration: reg, passId: pass.pass_id, qrToken: pass.qr_token,
+    });
+    full = resolveStructuredFile('event-passes', regen.qrPath.replace(/^event-passes\//, ''));
+  }
+  res.setHeader('Content-Type', 'image/png');
+  res.sendFile(full);
+});
 
-  // SMS-only notification to student mobile + admin 7720930334
-  const studentSms = await sendSms({
-    eventId: reg.event_id,
-    eventRegistrationId: reg.id,
-    recipientMobile: reg.contact_number,
-    recipientRole: 'student',
-    toggleKey: 'pass_generated',
-    notificationType: 'registration_approved_pass',
-    messageBody: renderSmsTemplate(cfg.templates.registration_approved || DEFAULT_SMS_TEMPLATES.registration_approved, {
-      STUDENT_NAME: reg.full_name,
-      EVENT_NAME: reg.event_title,
-      EVENT_DATE: reg.event_date,
-      VENUE: reg.venue,
-      PASS_ID: passId,
-      LINK: passLink,
-    }),
-  });
-  const adminSms = await notifyAdminSms({
-    eventId: reg.event_id,
-    eventRegistrationId: reg.id,
-    toggleKey: 'registration_decision',
-    notificationType: 'registration_approved_admin',
-    messageBody: `EventSphere Admin Alert: Approved ${reg.full_name} (${reg.prn_number}) for ${reg.event_title}. Pass ID: ${passId}. Student SMS: ${studentSms.status}.`,
-  });
-
+app.post('/api/admin/event-passes/:passId/whatsapp-status', requireAuth, requireRole('admin', 'coordinator'), (req, res) => {
+  const passId = decodeURIComponent(String(req.params.passId || ''));
+  const { status } = req.body || {};
+  if (!['WHATSAPP_READY', 'MANUALLY_SENT', 'DELIVERY_NOT_CONFIRMED'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid WhatsApp delivery status.' });
+  }
+  const pass = db.prepare('SELECT * FROM event_passes WHERE pass_id = ?').get(passId);
+  if (!pass) return res.status(404).json({ error: 'Event pass not found.' });
+  const ts = status === 'MANUALLY_SENT' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null;
   db.prepare(
-    `UPDATE event_registrations
-     SET approval_status = 'approved', registration_status = 'confirmed', pass_id = ?, qr_token = ?,
-         pass_sms_status = ?, pass_sms_attempts = pass_sms_attempts + 1, pass_sms_sent_at = ?, pass_sms_error = ?,
-         reviewed_by = ?, reviewed_at = ?, review_note = ?
-     WHERE id = ?`
-  ).run(
-    passId, qrToken,
-    studentSms.status, studentSms.status === 'sent' ? ts : null, studentSms.error || '',
-    req.user.id, ts, String(req.body?.note || 'Approved by admin.').trim(), id
-  );
-  recordAdminAudit(req.user, 'registration_approved', 'event_registration', id, `Approved ${reg.prn_number} for ${reg.event_title}, Pass ${passId}, SMS=${studentSms.status}`);
+    'UPDATE event_passes SET whatsapp_status = ?, whatsapp_marked_sent_at = COALESCE(?, whatsapp_marked_sent_at), whatsapp_marked_sent_by = ? WHERE pass_id = ?'
+  ).run(status, ts, req.user.id, passId);
+  db.prepare(
+    'UPDATE event_registrations SET whatsapp_pass_status = ?, whatsapp_pass_sent_at = COALESCE(?, whatsapp_pass_sent_at) WHERE id = ?'
+  ).run(status, ts, pass.event_registration_id);
+  recordAdminAudit(req.user, 'pass_whatsapp_status', 'event_passes', passId, `Marked ${status}`);
+  res.json({ success: true, whatsapp_status: status, whatsapp_marked_sent_at: ts });
+});
 
-  res.json({
-    success: true,
-    pass_id: passId,
-    qr_token: qrToken,
-    pass_sms_status: studentSms.status,
-    pass_sms_error: studentSms.error || '',
-    admin_sms_status: adminSms.status,
-    sms_configured: studentSms.configured,
-    registration: db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(id),
+app.post('/api/admin/event-passes/:passId/revoke', requireAuth, requireRole('admin'), (req, res) => {
+  const passId = decodeURIComponent(String(req.params.passId || ''));
+  const reason = String(req.body?.reason || 'Revoked by administrator.').trim();
+  const pass = db.prepare('SELECT * FROM event_passes WHERE pass_id = ?').get(passId);
+  if (!pass) return res.status(404).json({ error: 'Event pass not found.' });
+  db.prepare("UPDATE event_passes SET status = 'REVOKED', revoked_at = datetime('now'), revoked_reason = ? WHERE pass_id = ?").run(reason, passId);
+  recordAdminAudit(req.user, 'pass_revoked', 'event_passes', passId, reason);
+  res.json({ success: true, status: 'REVOKED' });
+});
+
+app.post('/api/admin/event-passes/:passId/regenerate', requireAuth, requireRole('admin'), async (req, res) => {
+  const passId = decodeURIComponent(String(req.params.passId || ''));
+  const pass = db.prepare('SELECT * FROM event_passes WHERE pass_id = ?').get(passId);
+  if (!pass) return res.status(404).json({ error: 'Event pass not found.' });
+  const reg = db.prepare('SELECT er.*, e.title as event_title, e.event_date, e.start_time, e.end_time, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?').get(pass.event_registration_id);
+  if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+  const newToken = generateQrToken(reg.event_id, reg.id);
+  const assets = await generateAndStoreEventPass({
+    event: { id: reg.event_id, title: reg.event_title, event_date: reg.event_date, start_time: reg.start_time, end_time: reg.end_time, venue: reg.venue },
+    registration: reg, passId: pass.pass_id, qrToken: newToken,
   });
+  db.prepare("UPDATE event_passes SET qr_token = ?, pdf_path = ?, qr_path = ?, status = 'ACTIVE', revoked_at = NULL, revoked_reason = '' WHERE pass_id = ?")
+    .run(newToken, assets.pdfPath, assets.qrPath, passId);
+  db.prepare('UPDATE event_registrations SET qr_token = ? WHERE id = ?').run(newToken, reg.id);
+  recordAdminAudit(req.user, 'pass_regenerated', 'event_passes', passId, 'Issued fresh QR token and pass PDF');
+  res.json({ success: true, pass_id: passId, qr_token: newToken, status: 'ACTIVE' });
 });
 
 app.post('/api/admin/event-registrations/:id/reject', requireAuth, requireRole('admin', 'coordinator'), async (req, res) => {
@@ -1411,28 +1671,50 @@ app.post('/api/post-event/login', (req, res) => {
 
 app.get('/api/post-event/my-events', requirePostEventSession, (req, res) => {
   const prn = req.postEventPrn;
+  const origin = `${req.protocol}://${req.get('host')}`;
   const registrations = db
     .prepare(
       `SELECT er.id, er.registration_code, er.event_id, er.full_name, er.prn_number, er.department, er.branch,
-              er.approval_status, er.pass_id, er.qr_token, er.attendance_status, er.pass_email_status, er.created_at,
-              e.title as event_title, e.category, e.event_date, e.start_time, e.end_time, e.venue, e.status as event_status,
+              er.approval_status, er.pass_id, er.qr_token, er.attendance_status, er.participation_status,
+              er.whatsapp_pass_status, er.created_at,
+              e.title as event_title, e.category, e.event_date, e.start_time, e.end_time, e.venue,
+              COALESCE(e.lifecycle_status, e.status) as event_status,
+              ep.status as pass_status,
               ef.id as feedback_id, ef.rating, ef.what_learned, ef.what_liked, ef.suggestions, ef.comments,
               ef.photo_url, ef.status as feedback_status, ef.review_note as feedback_review_note,
+              mc.id as manual_cert_id, mc.original_filename as manual_cert_filename,
+              mc.approval_status as manual_cert_approval_status, mc.whatsapp_status as manual_cert_whatsapp_status,
+              mc.uploaded_at as manual_cert_uploaded_at,
               ic.certificate_code, ic.pdf_url as certificate_pdf_url, ic.filename as certificate_filename,
               ic.email_status as certificate_email_status, ic.issued_at as certificate_issued_at
        FROM event_registrations er
        JOIN events e ON e.id = er.event_id
+       LEFT JOIN event_passes ep ON ep.event_registration_id = er.id
        LEFT JOIN event_feedback ef ON ef.event_id = er.event_id AND ef.event_registration_id = er.id
+       LEFT JOIN manual_certificates mc ON mc.event_id = er.event_id AND UPPER(mc.prn_number) = UPPER(er.prn_number)
        LEFT JOIN issued_certificates_v2 ic ON ic.event_registration_id = er.id
        WHERE UPPER(er.prn_number) = ?
        ORDER BY e.event_date DESC`
     )
-    .all(prn);
+    .all(prn)
+    .map((r) => {
+      const out = { ...r };
+      if (r.pass_id && r.pass_status !== 'REVOKED') {
+        const pTok = makeSignedFileToken('pass', r.pass_id);
+        out.signed_pass_pdf_url = `${origin}/api/passes/${encodeURIComponent(r.pass_id)}/pdf?t=${encodeURIComponent(pTok)}`;
+        out.signed_pass_qr_url = `${origin}/api/passes/${encodeURIComponent(r.pass_id)}/qr?t=${encodeURIComponent(pTok)}`;
+      }
+      if (r.manual_cert_id) {
+        const cTok = makeSignedFileToken('manual_cert', r.manual_cert_id);
+        out.signed_manual_cert_url = `${origin}/api/certificates/manual/${r.manual_cert_id}/pdf?t=${encodeURIComponent(cTok)}`;
+      }
+      return out;
+    });
 
   res.json({ prn, registrations });
 });
 
-app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipationPhoto.single('photo'), async (req, res) => {
+app.post('/api/post-event/feedback', requirePostEventSession, uploadFeedbackPhoto.single('photo'), async (req, res) => {
   const regId = Number(req.body?.event_registration_id);
   const reg = db
     .prepare('SELECT er.*, e.title as event_title, COALESCE(e.lifecycle_status, e.status) as event_status FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ? AND UPPER(er.prn_number) = ?')
@@ -1464,7 +1746,7 @@ app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipatio
     return res.status(409).json({ error: 'Feedback has already been submitted for this event.' });
   }
 
-  const photoUrl = req.file ? `/api/files/photos/${req.file.filename}` : (existing?.photo_url || null);
+  const photoUrl = req.file ? `/api/files/event-feedback-photos/${req.file.filename}` : (existing?.photo_url || null);
   const whatLearned = String(req.body?.what_learned || '').trim().slice(0, 1000);
   const whatLiked = String(req.body?.what_liked || '').trim().slice(0, 1000);
   const suggestions = String(req.body?.suggestions || '').trim().slice(0, 1000);
@@ -1497,7 +1779,8 @@ app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipatio
 
   res.status(201).json({
     success: true,
-    message: 'Your feedback has been submitted. Waiting for admin approval.',
+    status: 'PENDING_REVIEW',
+    message: 'Thank you for participating! Your feedback has been submitted and is waiting for admin approval.',
   });
 });
 
@@ -1602,89 +1885,19 @@ app.post('/api/admin/feedback/:id/review', requireAuth, requireRole('admin'), as
       return res.json({ success: true, status: action, sms_status: smsRes.status });
     }
 
-    let issued = db
-      .prepare('SELECT * FROM issued_certificates_v2 WHERE event_registration_id = ?')
-      .get(fb.reg_id);
+    // Section 11: Update participation status from EVENT_ATTENDED -> SUCCESSFULLY_COMPLETED
+    // Keep original Event Pass & QR code UNCHANGED. Manual Certificate PDF is uploaded by admin separately.
+    db.prepare(
+      "UPDATE event_registrations SET participation_status = 'SUCCESSFULLY_COMPLETED' WHERE id = ?"
+    ).run(fb.reg_id);
 
-    let studentSms = { status: 'pending', error: '', configured: cfg.configured };
-    let adminSms = { status: 'pending' };
-
-    if (!issued) {
-      let tpl = getTemplateForEvent(fb.event_id);
-      if (!tpl) {
-        tpl = db.prepare("SELECT * FROM certificate_templates WHERE status != 'archived' ORDER BY id ASC LIMIT 1").get();
-      }
-      const certCode = generateCertCode(fb.event_id, fb.reg_id);
-      const origin = `${req.protocol}://${req.get('host')}`;
-      const verifyUrl = `${origin}/verify-certificate?code=${encodeURIComponent(certCode)}`;
-      const dataMap = {
-        STUDENT_NAME: fb.full_name,
-        PRN_NUMBER: fb.prn_number,
-        DEPARTMENT: fb.department || 'Department of Integrated B.Tech',
-        BRANCH: fb.branch || 'Integrated B.Tech',
-        PROGRAMME: 'Integrated B.Tech',
-        EVENT_NAME: fb.event_title,
-        EVENT_DATE: fb.event_date,
-        CERTIFICATE_ID: certCode,
-        ISSUE_DATE: new Date().toISOString().slice(0, 10),
-        UNIVERSITY_NAME: 'Sanjivani University',
-      };
-      const pdfBytes = await generateCertificatePdfBytes({ template: tpl, dataMap, verifyUrl });
-      const filename = buildCertificateFilename(fb.full_name, fb.event_title);
-      const pdfUrl = saveGeneratedPdf(filename, pdfBytes);
-      const downloadLink = `${origin}${pdfUrl}`;
-
-      studentSms = await sendSms({
-        eventId: fb.event_id,
-        eventRegistrationId: fb.reg_id,
-        recipientMobile: fb.contact_number,
-        recipientRole: 'student',
-        toggleKey: 'feedback_decision',
-        notificationType: 'certificate_generated_student',
-        messageBody: renderSmsTemplate(cfg.templates.feedback_approved || DEFAULT_SMS_TEMPLATES.feedback_approved, {
-          STUDENT_NAME: fb.full_name,
-          EVENT_NAME: fb.event_title,
-          CERT_ID: certCode,
-          LINK: downloadLink,
-        }),
-      });
-      adminSms = await notifyAdminSms({
-        eventId: fb.event_id,
-        eventRegistrationId: fb.reg_id,
-        toggleKey: 'certificate_generated',
-        notificationType: 'certificate_generated_admin',
-        messageBody: renderSmsTemplate(cfg.templates.certificate_generated || DEFAULT_SMS_TEMPLATES.certificate_generated, {
-          CERT_ID: certCode,
-          STUDENT_NAME: fb.full_name,
-          PRN: fb.prn_number,
-          EVENT_NAME: fb.event_title,
-        }),
-      });
-
-      const ins = db
-        .prepare(
-          `INSERT INTO issued_certificates_v2 (
-            certificate_code, event_id, event_registration_id, prn_number, student_name, email,
-            template_id, pdf_url, filename, email_status, email_attempts, email_sent_at, email_error, issued_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-        )
-        .run(
-          certCode, fb.event_id, fb.reg_id, fb.prn_number, fb.full_name, fb.email,
-          tpl?.id || null, pdfUrl, filename, studentSms.status,
-          studentSms.status === 'sent' ? ts : null, studentSms.error || '', req.user.id
-        );
-      issued = db.prepare('SELECT * FROM issued_certificates_v2 WHERE id = ?').get(Number(ins.lastInsertRowid));
-      recordAdminAudit(req.user, 'feedback_approved_cert_issued', 'issued_certificates_v2', issued.id, `Cert ${certCode} issued to ${fb.prn_number}, SMS=${studentSms.status}`);
-    }
+    recordAdminAudit(req.user, 'feedback_approved_completed', 'event_registration', fb.reg_id, `Marked ${fb.prn_number} (${fb.event_title}) as SUCCESSFULLY_COMPLETED. Original pass preserved.`);
 
     res.json({
       success: true,
       status: 'approved',
-      certificate: issued,
-      sms_status: studentSms.status,
-      sms_error: studentSms.error || '',
-      admin_sms_status: adminSms.status,
-      sms_configured: studentSms.configured,
+      participation_status: 'SUCCESSFULLY_COMPLETED',
+      message: 'Feedback approved! Participation status updated to SUCCESSFULLY COMPLETED. Original Event Pass & QR preserved. Upload the original certificate PDF in Certificates → Manual Certificate Management.',
     });
   } catch (err) {
     console.error('Feedback review/auto-cert error:', err);
@@ -2237,17 +2450,28 @@ app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
       error: `Wrong event pass! This pass belongs to "${evReg.event_title}", not the currently selected event.`,
     });
   }
+  const passRow = db.prepare('SELECT * FROM event_passes WHERE event_registration_id = ?').get(evReg.id);
+  if (passRow && passRow.status === 'REVOKED') {
+    return res.status(403).json({
+      error: `Revoked pass rejected: Event Pass ${passRow.pass_id} has been revoked by administration.`,
+    });
+  }
   if (evReg.attendance_status === 'present') {
     return res.status(409).json({
-      error: `Duplicate scan rejected: ${evReg.full_name} (${evReg.prn_number}) was already marked Present.`,
+      error: `Duplicate scan rejected: ${evReg.full_name} (${evReg.prn_number}) was already marked Present. Participation Status: ${evReg.participation_status || 'EVENT_ATTENDED'}.`,
       alreadyPresent: true,
+      participation_status: evReg.participation_status || 'EVENT_ATTENDED',
     });
   }
   if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, evReg.event_id)) {
     return res.status(403).json({ error: 'You are not assigned as coordinator for this event.' });
   }
   db.prepare(
-    `UPDATE event_registrations SET attendance_status = 'present', attendance_verified_at = datetime('now'), attendance_verified_by = ?
+    `UPDATE event_registrations
+     SET attendance_status = 'present',
+         participation_status = CASE WHEN participation_status = 'SUCCESSFULLY_COMPLETED' THEN 'SUCCESSFULLY_COMPLETED' ELSE 'EVENT_ATTENDED' END,
+         attendance_verified_at = datetime('now'),
+         attendance_verified_by = ?
      WHERE id = ?`
   ).run(req.user.id, evReg.id);
 
@@ -3125,16 +3349,25 @@ app.get('/api/admin/analytics', requireAuth, requireRole('admin'), (_req, res) =
   const pendingCertificates = db.prepare("SELECT COUNT(*) as c FROM certificates WHERE status = 'pending'").get().c;
   const pendingPhotos = db.prepare("SELECT COUNT(*) as c FROM participation_photos WHERE status = 'pending'").get().c;
   const totalEvents = db.prepare('SELECT COUNT(*) as c FROM events').get().c;
+  const publishedEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE COALESCE(lifecycle_status, status) IN ('published', 'registration_open', 'ongoing', 'registration_closed', 'completed')").get().c;
+  const draftEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE COALESCE(lifecycle_status, status) = 'draft'").get().c;
   const upcomingEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE COALESCE(lifecycle_status, status) IN ('published', 'registration_open', 'ongoing')").get().c;
   const completedEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE COALESCE(lifecycle_status, status) = 'completed'").get().c;
-  const totalRegistrations = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status != 'rejected'").get().c;
+  const totalRegistrations = db.prepare('SELECT COUNT(*) as c FROM event_registrations').get().c;
+  const pendingApprovalsCount = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status = 'pending_approval'").get().c;
+  const approvedRegistrationsCount = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status = 'approved'").get().c;
+  const rejectedRegistrationsCount = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status = 'rejected'").get().c;
+  const passesGeneratedCount = db.prepare("SELECT COUNT(*) as c FROM event_passes WHERE status = 'ACTIVE'").get().c;
   const totalPresent = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE attendance_status = 'present'").get().c;
   const totalAbsent = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE attendance_status = 'absent'").get().c;
+  const feedbackPendingReview = db.prepare("SELECT COUNT(*) as c FROM event_feedback WHERE status = 'pending_review'").get().c;
+  const feedbackApprovedCount = db.prepare("SELECT COUNT(*) as c FROM event_feedback WHERE status = 'approved'").get().c;
+  const successfullyCompletedCount = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE participation_status = 'SUCCESSFULLY_COMPLETED'").get().c;
   const feedbackCount = db.prepare('SELECT COUNT(*) as c FROM event_feedback').get().c;
-  const pendingFeedback = Math.max(0, totalPresent - feedbackCount);
+  const pendingFeedback = feedbackPendingReview;
   const manualCertsUploaded = db.prepare('SELECT COUNT(*) as c FROM manual_certificates').get().c;
-  const pendingCertificateUploads = Math.max(0, totalPresent - manualCertsUploaded);
-  const certificatesDelivered = db.prepare("SELECT COUNT(*) as c FROM manual_certificates WHERE delivery_status = 'sent'").get().c;
+  const pendingCertificateUploads = Math.max(0, successfullyCompletedCount - manualCertsUploaded);
+  const certificatesDelivered = db.prepare("SELECT COUNT(*) as c FROM manual_certificates WHERE whatsapp_status = 'MANUALLY_SENT' OR delivery_status = 'sent'").get().c;
 
   const branchRegistrations = db
     .prepare(
@@ -3216,12 +3449,21 @@ app.get('/api/admin/analytics', requireAuth, requireRole('admin'), (_req, res) =
       pendingCertificates,
       pendingPhotos,
       totalEvents,
+      publishedEventsCount,
+      draftEventsCount,
       upcomingEventsCount,
       completedEventsCount,
       totalRegistrations,
+      pendingApprovalsCount,
+      approvedRegistrationsCount,
+      rejectedRegistrationsCount,
+      passesGeneratedCount,
       totalPresent,
       totalAbsent,
       pendingFeedback,
+      feedbackApprovedCount,
+      successfullyCompletedCount,
+      manualCertsUploaded,
       pendingCertificateUploads,
       certificatesDelivered,
     },
@@ -3246,6 +3488,7 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
     event_date,
     start_time,
     end_time,
+    registration_start_date,
     registration_deadline,
     max_participants,
     club_id,
@@ -3264,6 +3507,10 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
     return res.status(400).json({ error: 'Event Name, Category, Venue, and Event Date are required.' });
   }
   const deadline = registration_deadline || event_date;
+  const regStart = registration_start_date || null;
+  if (regStart && regStart > deadline) {
+    return res.status(400).json({ error: 'Registration start date cannot be after the registration deadline.' });
+  }
   if (deadline > event_date) {
     return res.status(400).json({ error: 'Registration deadline cannot be after the event date.' });
   }
@@ -3284,9 +3531,9 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
     .prepare(
       `INSERT INTO events (
         title, slug, category, description, venue, department, event_date, start_time, end_time,
-        registration_deadline, max_participants, club_id, coordinator_id, rules, eligible_branches, eligible_semesters,
+        registration_start_date, registration_deadline, max_participants, club_id, coordinator_id, rules, eligible_branches, eligible_semesters,
         accent_color, banner_url, certificate_signatory_name, certificate_signatory_title, status, lifecycle_status, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       title.trim(),
@@ -3298,6 +3545,7 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
       event_date,
       sTime,
       eTime,
+      regStart,
       deadline,
       cap,
       club_id ? Number(club_id) : null,
@@ -3323,6 +3571,202 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
   recordAdminAudit(req.user, 'event_created', 'event', newEvId, `Created "${title.trim()}" (${lcStatus})`);
   const created = db.prepare('SELECT *, COALESCE(lifecycle_status, status) as status FROM events WHERE id = ?').get(newEvId);
   res.status(201).json({ event: created });
+});
+
+app.post('/api/admin/events/:id/poster', requireAuth, requireRole('admin', 'coordinator'), uploadEventPoster.single('poster'), (req, res) => {
+  const eventId = Number(req.params.id);
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(403).json({ error: 'Not authorized to manage posters for this event.' });
+  }
+  if (!req.file) return res.status(400).json({ error: 'Please upload a PNG, JPG, or JPEG poster (max 5 MB).' });
+  const existing = db.prepare('SELECT poster_path FROM events WHERE id = ?').get(eventId);
+  if (!existing) {
+    fs.unlink(req.file.path, () => {});
+    return res.status(404).json({ error: 'Event not found.' });
+  }
+  const posterPath = `event-posters/${req.file.filename}`;
+  const posterUrl = `/api/files/event-posters/${req.file.filename}`;
+  db.prepare('UPDATE events SET poster_url = ?, poster_path = ?, banner_url = ? WHERE id = ?').run(posterUrl, posterPath, posterUrl, eventId);
+  recordAdminAudit(req.user, 'event_poster_uploaded', 'event', eventId, posterPath);
+  res.json({ poster_url: posterUrl, poster_path: posterPath, banner_url: posterUrl });
+});
+
+app.delete('/api/admin/events/:id/poster', requireAuth, requireRole('admin', 'coordinator'), (req, res) => {
+  const eventId = Number(req.params.id);
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    return res.status(403).json({ error: 'Not authorized to manage posters for this event.' });
+  }
+  db.prepare('UPDATE events SET poster_url = NULL, poster_path = NULL, banner_url = NULL WHERE id = ?').run(eventId);
+  recordAdminAudit(req.user, 'event_poster_removed', 'event', eventId, 'Removed poster');
+  res.json({ success: true });
+});
+
+// ========================
+// ADMIN: MANUAL ORIGINAL CERTIFICATE PDF UPLOAD & WHATSAPP DELIVERY
+// ========================
+app.get('/api/admin/manual-certs', requireAuth, requireRole('admin'), (req, res) => {
+  const { event_id, search } = req.query;
+  if (!event_id) return res.status(400).json({ error: 'event_id is required.' });
+  const evId = Number(event_id);
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(evId);
+  if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+  const where = ['er.event_id = ?'];
+  const params = [evId];
+  if (search?.trim()) {
+    const q = `%${search.trim()}%`;
+    where.push('(er.full_name LIKE ? OR er.prn_number LIKE ? OR er.email LIKE ?)');
+    params.push(q, q, q);
+  }
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const students = db
+    .prepare(
+      `SELECT er.id as registration_id, er.registration_code, er.event_id, er.full_name, er.prn_number,
+              er.email, er.contact_number, er.department, er.branch,
+              er.approval_status, er.attendance_status, er.participation_status,
+              ef.status as feedback_status,
+              mc.id as cert_id, mc.original_filename, mc.file_size, mc.file_url, mc.file_path,
+              mc.approval_status as cert_approval_status, mc.whatsapp_status as cert_whatsapp_status,
+              mc.whatsapp_marked_sent_at as cert_whatsapp_sent_at, mc.uploaded_at as cert_uploaded_at
+       FROM event_registrations er
+       LEFT JOIN event_feedback ef ON ef.event_id = er.event_id AND ef.event_registration_id = er.id
+       LEFT JOIN manual_certificates mc ON mc.event_id = er.event_id AND UPPER(mc.prn_number) = UPPER(er.prn_number)
+       WHERE ${where.join(' AND ')}
+       ORDER BY CASE er.participation_status WHEN 'SUCCESSFULLY_COMPLETED' THEN 0 WHEN 'EVENT_ATTENDED' THEN 1 ELSE 2 END, er.full_name ASC`
+    )
+    .all(...params)
+    .map((row) => {
+      const eligible = row.approval_status === 'approved' && row.attendance_status === 'present' && row.feedback_status === 'approved';
+      if (!row.cert_id) return { ...row, eligible };
+      const cTok = makeSignedFileToken('manual_cert', row.cert_id);
+      const signedPdfUrl = `${origin}/api/certificates/manual/${row.cert_id}/pdf?t=${encodeURIComponent(cTok)}`;
+      const waMsg = buildWhatsAppCertMessage({
+        studentName: row.full_name,
+        eventTitle: event.title,
+        prn: row.prn_number,
+        certLink: signedPdfUrl,
+      });
+      return {
+        ...row,
+        eligible,
+        signed_cert_pdf_url: signedPdfUrl,
+        whatsapp_cert_url: `https://wa.me/${normalizeWaPhone(row.contact_number)}?text=${encodeURIComponent(waMsg)}`,
+        whatsapp_cert_message: waMsg,
+      };
+    });
+
+  res.json({ event, students });
+});
+
+app.post('/api/admin/manual-certs/upload', requireAuth, requireRole('admin'), uploadManualCertificatePdf.single('certificate'), (req, res) => {
+  const eventId = Number(req.body?.event_id);
+  const regId = Number(req.body?.registration_id);
+  if (!req.file) return res.status(400).json({ error: 'Please select an original PDF (.pdf) certificate file.' });
+
+  const reg = db
+    .prepare(
+      `SELECT er.*, e.title as event_title, ef.status as feedback_status
+       FROM event_registrations er
+       JOIN events e ON e.id = er.event_id
+       LEFT JOIN event_feedback ef ON ef.event_id = er.event_id AND ef.event_registration_id = er.id
+       WHERE er.id = ? AND er.event_id = ?`
+    )
+    .get(regId, eventId);
+  if (!reg) return res.status(404).json({ error: 'Student registration not found for this event.' });
+  if (reg.attendance_status !== 'present') {
+    return res.status(400).json({ error: `Cannot upload certificate: ${reg.full_name} (${reg.prn_number}) attendance is not PRESENT.` });
+  }
+  if (reg.feedback_status !== 'approved') {
+    return res.status(400).json({ error: `Cannot upload certificate: ${reg.full_name} (${reg.prn_number}) post-event feedback must be APPROVED first.` });
+  }
+
+  // Save exact original PDF bytes unmodified!
+  const relPath = `${eventId}/${regId}/certificate.pdf`;
+  const saved = saveStructuredFile('event-certificates', relPath, req.file.buffer);
+  const origName = String(req.file.originalname || 'certificate.pdf').replace(/[^\w.\- ()]/g, '_');
+
+  const existing = db
+    .prepare('SELECT id FROM manual_certificates WHERE event_id = ? AND UPPER(prn_number) = UPPER(?)')
+    .get(eventId, reg.prn_number);
+
+  let certId;
+  if (existing) {
+    db.prepare(
+      `UPDATE manual_certificates
+       SET event_registration_id=?, student_name=?, email=?, file_url='', file_path=?, original_filename=?,
+           file_size=?, approval_status='pending', whatsapp_status='UPLOADED',
+           uploaded_by=?, uploaded_by_name=?, uploaded_at=datetime('now'), updated_at=datetime('now')
+       WHERE id=?`
+    ).run(regId, reg.full_name, reg.email, saved.storagePath, origName, req.file.size, req.user.id, req.user.full_name, existing.id);
+    certId = existing.id;
+  } else {
+    const ins = db.prepare(
+      `INSERT INTO manual_certificates (
+        event_id, event_registration_id, prn_number, student_name, email,
+        file_url, file_path, original_filename, file_size, approval_status, whatsapp_status,
+        uploaded_by, uploaded_by_name
+      ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 'pending', 'UPLOADED', ?, ?)`
+    ).run(eventId, regId, reg.prn_number, reg.full_name, reg.email, saved.storagePath, origName, req.file.size, req.user.id, req.user.full_name);
+    certId = Number(ins.lastInsertRowid);
+  }
+
+  const fileUrl = `/api/certificates/manual/${certId}/pdf`;
+  db.prepare('UPDATE manual_certificates SET file_url = ? WHERE id = ?').run(fileUrl, certId);
+  recordAdminAudit(req.user, 'manual_cert_uploaded', 'manual_certificates', certId, `Uploaded original PDF "${origName}" for ${reg.prn_number}`);
+
+  res.status(201).json({
+    success: true,
+    certificate: db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(certId),
+  });
+});
+
+app.post('/api/admin/manual-certs/:id/approve', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const cert = db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(id);
+  if (!cert) return res.status(404).json({ error: 'Certificate not found.' });
+  db.prepare(
+    `UPDATE manual_certificates
+     SET approval_status = 'approved', whatsapp_status = 'WHATSAPP_READY',
+         approved_at = datetime('now'), approved_by = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(req.user.id, id);
+  recordAdminAudit(req.user, 'manual_cert_approved', 'manual_certificates', id, `Approved original PDF for ${cert.prn_number} (WhatsApp Ready)`);
+  res.json({ success: true, whatsapp_status: 'WHATSAPP_READY' });
+});
+
+app.post('/api/admin/manual-certs/:id/whatsapp-status', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const { status } = req.body || {};
+  if (!['WHATSAPP_READY', 'MANUALLY_SENT', 'DELIVERY_NOT_CONFIRMED'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid WhatsApp certificate delivery status.' });
+  }
+  const cert = db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(id);
+  if (!cert) return res.status(404).json({ error: 'Certificate not found.' });
+  const ts = status === 'MANUALLY_SENT' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null;
+  db.prepare(
+    `UPDATE manual_certificates
+     SET whatsapp_status = ?, whatsapp_marked_sent_at = COALESCE(?, whatsapp_marked_sent_at),
+         whatsapp_marked_sent_by = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(status, ts, req.user.id, id);
+  recordAdminAudit(req.user, 'manual_cert_whatsapp_status', 'manual_certificates', id, `Marked ${status}`);
+  res.json({ success: true, whatsapp_status: status, whatsapp_marked_sent_at: ts });
+});
+
+app.get('/api/certificates/manual/:id/pdf', (req, res) => {
+  const id = Number(req.params.id);
+  if (!canAccessPrivateFile(req, 'manual_cert', id)) {
+    return res.status(401).json({ error: 'Authorized access or valid signed link required to view this certificate PDF.' });
+  }
+  const cert = db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(id);
+  if (!cert) return res.status(404).json({ error: 'Certificate not found.' });
+  const rel = String(cert.file_path || '').replace(/^event-certificates\//, '');
+  const full = rel ? resolveStructuredFile('event-certificates', rel) : null;
+  if (!full) return res.status(404).json({ error: 'Original certificate PDF file not found on storage.' });
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `inline; filename="${cert.original_filename || 'certificate.pdf'}"`);
+  res.sendFile(full);
 });
 
 app.post('/api/admin/events/:id/banner', requireAuth, requireRole('admin'), uploadParticipationPhoto.single('banner'), (req, res) => {
@@ -3364,7 +3808,7 @@ app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res)
   db.prepare(
     `UPDATE events SET
       title = ?, category = ?, description = ?, venue = ?, department = ?, event_date = ?, start_time = ?, end_time = ?,
-      registration_deadline = ?, max_participants = ?, club_id = ?, coordinator_id = ?, rules = ?, eligible_branches = ?, eligible_semesters = ?,
+      registration_start_date = ?, registration_deadline = ?, max_participants = ?, club_id = ?, coordinator_id = ?, rules = ?, eligible_branches = ?, eligible_semesters = ?,
       accent_color = ?, banner_url = ?, certificate_signatory_name = ?, certificate_signatory_title = ?, status = ?, lifecycle_status = ?
      WHERE id = ?`
   ).run(
@@ -3376,6 +3820,7 @@ app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res)
     nextDate,
     nextStart,
     nextEnd,
+    b.registration_start_date !== undefined ? (b.registration_start_date || null) : existing.registration_start_date,
     nextDeadline,
     Math.floor(nextCap),
     b.club_id === '' || b.club_id === null ? null : b.club_id ? Number(b.club_id) : existing.club_id,

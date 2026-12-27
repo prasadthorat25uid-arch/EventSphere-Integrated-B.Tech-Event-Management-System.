@@ -70,8 +70,7 @@ export const PostEventPanel: React.FC<Props> = ({ events, onRefreshEvents, toast
         body: JSON.stringify({ action, review_note: reviewNote }),
       });
       if (action === 'approved') {
-        const smsNote = res.sms_status === 'sent' ? 'Student & admin notified by SMS!' : `SMS status: ${res.sms_status || 'failed'} (${res.sms_error || 'gateway not configured'}).`;
-        toast(res.sms_status === 'sent' ? 'success' : 'info', `Feedback approved! Certificate ${res.certificate?.certificate_code || ''} generated. ${smsNote}`);
+        toast('success', 'Feedback approved! Participation status updated to SUCCESSFULLY COMPLETED. Original Event Pass & QR preserved.');
       } else {
         toast('info', `Feedback updated to ${action.replace(/_/g, ' ')}.`);
       }

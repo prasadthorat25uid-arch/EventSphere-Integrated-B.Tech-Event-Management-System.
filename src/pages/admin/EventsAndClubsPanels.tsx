@@ -39,6 +39,9 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
   const [coordRole, setCoordRole] = useState('Event Coordinator');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const [posterFile, setPosterFile] = useState<File | null>(null);
+  const [posterPreview, setPosterPreview] = useState<string | null>(null);
+  const [removePosterFlag, setRemovePosterFlag] = useState(false);
   const [search, setSearch] = useState('');
   const [filterCategory, setFilterCategory] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all');
@@ -53,6 +56,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     event_date: '2027-03-10',
     start_time: '10:00',
     end_time: '13:00',
+    registration_start_date: '',
     registration_deadline: '2027-03-08',
     max_participants: 100,
     club_id: '',
@@ -62,6 +66,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     eligible_semesters: [1, 2, 3, 4, 5, 6, 7, 8],
     accent_color: '#1B365D',
     banner_url: '',
+    poster_url: '',
     certificate_signatory_name: 'Sachin Babulal Jadhav',
     certificate_signatory_title: 'Head of Department of Integrated Bachelor of Technology',
     status: 'published',
@@ -71,6 +76,9 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
   const openCreate = () => {
     setEditing(null);
     setFormError('');
+    setPosterFile(null);
+    setPosterPreview(null);
+    setRemovePosterFlag(false);
     setForm(emptyForm);
     setModalOpen(true);
   };
@@ -78,6 +86,9 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
   const openEdit = (ev: EventItem) => {
     setEditing(ev);
     setFormError('');
+    setPosterFile(null);
+    setPosterPreview(ev.poster_url || ev.banner_url || null);
+    setRemovePosterFlag(false);
     setForm({
       title: ev.title,
       category: ev.category,
@@ -87,6 +98,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
       event_date: ev.event_date,
       start_time: ev.start_time,
       end_time: ev.end_time,
+      registration_start_date: ev.registration_start_date || '',
       registration_deadline: ev.registration_deadline,
       max_participants: ev.max_participants,
       club_id: ev.club_id ? String(ev.club_id) : '',
@@ -96,6 +108,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
       eligible_semesters: ev.eligible_semesters || [],
       accent_color: ev.accent_color || '#1B365D',
       banner_url: ev.banner_url || '',
+      poster_url: ev.poster_url || '',
       certificate_signatory_name: ev.certificate_signatory_name || 'Sachin Babulal Jadhav',
       certificate_signatory_title: ev.certificate_signatory_title || 'Head of Department of Integrated Bachelor of Technology',
       status: ev.status,
@@ -107,6 +120,10 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     e.preventDefault();
     if (saving) return;
     setFormError('');
+    if (form.registration_start_date && form.registration_deadline && form.registration_start_date > form.registration_deadline) {
+      setFormError('Registration start date cannot be after the registration deadline.');
+      return;
+    }
     if (form.registration_deadline && form.event_date && form.registration_deadline > form.event_date) {
       setFormError('Registration deadline cannot be after the event date.');
       return;
@@ -121,19 +138,27 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     }
     setSaving(true);
     try {
+      let targetEventId: number | null = editing?.id || null;
       if (editing) {
         await api(`/api/admin/events/${editing.id}`, {
           method: 'PATCH',
           body: JSON.stringify(form),
         });
-        toast('success', 'Event updated successfully.');
       } else {
-        await api('/api/admin/events', {
+        const created = await api<{ event: EventItem }>('/api/admin/events', {
           method: 'POST',
           body: JSON.stringify(form),
         });
-        toast('success', 'Department event created!');
+        targetEventId = created.event?.id || null;
       }
+      if (targetEventId && posterFile) {
+        const fd = new FormData();
+        fd.append('poster', posterFile);
+        await api(`/api/admin/events/${targetEventId}/poster`, { method: 'POST', body: fd });
+      } else if (targetEventId && removePosterFlag && editing) {
+        await api(`/api/admin/events/${targetEventId}/poster`, { method: 'DELETE' });
+      }
+      toast('success', editing ? 'Event updated successfully.' : 'Department event created!');
       setModalOpen(false);
       await onRefresh();
     } catch (err: any) {
@@ -441,6 +466,10 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
             <input type="date" required value={form.event_date} onChange={(e) => setForm({ ...form, event_date: e.target.value })} className="su-input" />
           </div>
           <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Registration Start Date</label>
+            <input type="date" value={form.registration_start_date || ''} onChange={(e) => setForm({ ...form, registration_start_date: e.target.value })} className="su-input" />
+          </div>
+          <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">Registration Deadline</label>
             <input type="date" value={form.registration_deadline} onChange={(e) => setForm({ ...form, registration_deadline: e.target.value })} className="su-input" />
           </div>
@@ -498,15 +527,56 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
               ))}
             </div>
           </div>
-          {editing && (
-            <div className="sm:col-span-2 flex items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs">
-              <span>{form.banner_url ? 'Banner image attached' : 'No event banner uploaded yet'}</span>
-              <label className="su-btn-secondary text-xs py-1.5 cursor-pointer">
-                <Upload className="w-3.5 h-3.5" /> Upload Banner
-                <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={(e) => e.target.files?.[0] && uploadBanner(editing.id, e.target.files[0])} />
-              </label>
+          <div className="sm:col-span-2 rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="font-bold text-slate-800">Event Poster / Banner (Optional)</p>
+                <p className="text-[11px] text-slate-500">PNG, JPG, or JPEG • Max 5 MB • Stored in <code>event-posters</code> bucket.</p>
+              </div>
+              <div className="flex gap-2">
+                <label className="su-btn-secondary text-xs py-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" /> {posterPreview ? 'Change Image' : 'Upload Poster'}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/jpg"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      if (!['image/png', 'image/jpeg', 'image/jpg'].includes(f.type)) {
+                        setFormError('Only PNG, JPG, and JPEG poster images are supported.');
+                        return;
+                      }
+                      if (f.size > 5 * 1024 * 1024) {
+                        setFormError('Poster image must be 5 MB or smaller.');
+                        return;
+                      }
+                      setFormError('');
+                      setPosterFile(f);
+                      setRemovePosterFlag(false);
+                      setPosterPreview(URL.createObjectURL(f));
+                    }}
+                  />
+                </label>
+                {posterPreview && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPosterFile(null);
+                      setPosterPreview(null);
+                      setRemovePosterFlag(true);
+                    }}
+                    className="su-btn-secondary text-xs py-1.5 text-rose-700 border-rose-200"
+                  >
+                    Remove Image
+                  </button>
+                )}
+              </div>
             </div>
-          )}
+            {posterPreview && (
+              <img src={posterPreview} alt="Event Poster Preview" className="h-40 w-full object-cover rounded-lg border border-slate-200 bg-white" />
+            )}
+          </div>
           <div className="sm:col-span-2 flex justify-end gap-2 pt-3 border-t border-slate-200">
             <button type="button" onClick={() => setModalOpen(false)} className="su-btn-secondary">Cancel</button>
             <button type="submit" disabled={saving} className="su-btn-primary">{saving ? 'Saving…' : editing ? 'Save Changes' : 'Create Event'}</button>

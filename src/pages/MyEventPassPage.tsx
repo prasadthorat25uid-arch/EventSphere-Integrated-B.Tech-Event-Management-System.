@@ -220,44 +220,72 @@ export const MyEventPassPage: React.FC = () => {
           ) : (
             <div className="grid md:grid-cols-2 gap-4">
               {regs.map((r) => {
-                const canFeedback = r.approval_status === 'approved' && r.attendance_status === 'present';
+                const canFeedback = r.event_status === 'completed' && r.approval_status === 'approved' && r.attendance_status === 'present';
                 const fbEditable = !r.feedback_status || r.feedback_status === 'resubmission_requested';
-                const certStatus = r.certificate_pdf_url
-                  ? r.certificate_email_status === 'sent'
-                    ? 'SMS Sent'
-                    : r.certificate_email_status === 'failed'
-                      ? 'SMS Failed'
-                      : 'Generated'
-                  : r.feedback_status === 'approved'
-                    ? 'Pending Generation'
-                    : 'Not Eligible';
+                const hasManualCert = Boolean(r.manual_cert_id && r.signed_manual_cert_url);
+                const hasLegacyCert = Boolean(r.certificate_pdf_url);
+                const partStatus = r.participation_status || (r.feedback_status === 'approved' ? 'SUCCESSFULLY_COMPLETED' : r.attendance_status === 'present' ? 'EVENT_ATTENDED' : 'REGISTERED');
+                const certStatus = hasManualCert
+                  ? r.manual_cert_whatsapp_status === 'MANUALLY_SENT'
+                    ? 'Manually Sent'
+                    : r.manual_cert_approval_status === 'approved'
+                      ? 'Uploaded & Approved'
+                      : 'Uploaded'
+                  : hasLegacyCert
+                    ? 'Available'
+                    : partStatus === 'SUCCESSFULLY_COMPLETED'
+                      ? 'Pending Upload'
+                      : 'Not Eligible';
                 return (
                   <div key={r.id} className="su-card p-5 space-y-3 flex flex-col">
-                    <div>
-                      <p className="text-[11px] font-bold uppercase text-[#D97706]">{r.category}</p>
-                      <h3 className="text-base font-bold text-[#1B365D]">{r.event_title}</h3>
-                      <p className="text-xs text-slate-500">{r.event_date} • {r.venue}</p>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase text-[#D97706]">{r.category}</p>
+                        <h3 className="text-base font-bold text-[#1B365D]">{r.event_title}</h3>
+                        <p className="text-xs text-slate-500">{r.event_date} • {r.venue}</p>
+                      </div>
+                      {partStatus === 'SUCCESSFULLY_COMPLETED' && (
+                        <span className="rounded-full bg-emerald-100 text-emerald-800 px-2.5 py-1 text-[10px] font-extrabold whitespace-nowrap">
+                          Successfully Completed
+                        </span>
+                      )}
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-[11px] bg-slate-50 border border-slate-100 rounded-xl p-3">
-                      <div><span className="text-slate-500 block">Registration</span><StatusBadge status={r.approval_status === 'approved' ? 'approved' : r.approval_status === 'rejected' ? 'rejected' : 'pending'} label={r.approval_status.replace(/_/g, ' ')} /></div>
-                      <div><span className="text-slate-500 block">Attendance</span><StatusBadge status={r.attendance_status} label={r.attendance_status === 'pending' ? 'Registered' : r.attendance_status} /></div>
-                      <div><span className="text-slate-500 block">Feedback</span><StatusBadge status={r.feedback_status === 'approved' ? 'approved' : r.feedback_status === 'rejected' ? 'rejected' : r.feedback_status ? 'pending' : 'draft'} label={(r.feedback_status || 'Not Submitted').replace(/_/g, ' ')} /></div>
-                      <div><span className="text-slate-500 block">Certificate</span><StatusBadge status={certStatus === 'SMS Sent' || certStatus === 'Generated' ? 'approved' : certStatus === 'SMS Failed' ? 'rejected' : 'draft'} label={certStatus} /></div>
+                    <div className="rounded-xl border border-slate-200 overflow-hidden text-[11px]">
+                      <table className="w-full">
+                        <tbody className="divide-y divide-slate-100 bg-slate-50/70">
+                          <tr><td className="px-3 py-1.5 text-slate-500">Event Registration</td><td className="px-3 py-1.5 text-right font-bold text-slate-800">{r.approval_status === 'approved' ? 'Approved' : r.approval_status.replace(/_/g, ' ')}</td></tr>
+                          <tr><td className="px-3 py-1.5 text-slate-500">Event Pass / QR Pass</td><td className="px-3 py-1.5 text-right font-bold text-slate-800">{r.pass_id ? `${r.pass_id} (${r.pass_status || 'ACTIVE'})` : 'Pending Approval'}</td></tr>
+                          <tr><td className="px-3 py-1.5 text-slate-500">Attendance</td><td className="px-3 py-1.5 text-right font-bold text-slate-800">{r.attendance_status === 'present' ? 'Present' : r.attendance_status === 'absent' ? 'Absent' : 'Not Checked In'}</td></tr>
+                          <tr><td className="px-3 py-1.5 text-slate-500">Feedback</td><td className="px-3 py-1.5 text-right font-bold text-slate-800">{(r.feedback_status || 'Not Submitted').replace(/_/g, ' ')}</td></tr>
+                          <tr><td className="px-3 py-1.5 text-slate-500">Participation</td><td className={`px-3 py-1.5 text-right font-extrabold ${partStatus === 'SUCCESSFULLY_COMPLETED' ? 'text-emerald-700' : 'text-[#1B365D]'}`}>{partStatus.replace(/_/g, ' ')}</td></tr>
+                          <tr><td className="px-3 py-1.5 text-slate-500">Certificate</td><td className="px-3 py-1.5 text-right font-bold text-slate-800">{certStatus}</td></tr>
+                        </tbody>
+                      </table>
                     </div>
 
                     <div className="mt-auto flex flex-wrap gap-2 pt-2 border-t border-slate-100">
                       {r.approval_status === 'approved' && r.pass_id && (
                         <button onClick={() => setPassReg(r)} className="su-btn-primary text-xs py-1.5 px-3">
-                          <QrCode className="w-3.5 h-3.5" /> Event Pass
+                          <QrCode className="w-3.5 h-3.5" /> View Pass & QR
                         </button>
+                      )}
+                      {r.signed_pass_pdf_url && (
+                        <a href={r.signed_pass_pdf_url} target="_blank" rel="noreferrer" className="su-btn-secondary text-xs py-1.5 px-3">
+                          <Download className="w-3.5 h-3.5" /> Pass PDF
+                        </a>
                       )}
                       {canFeedback && fbEditable && (
                         <button onClick={() => openFeedback(r)} className="su-btn-accent text-xs py-1.5 px-3">
                           <MessageSquare className="w-3.5 h-3.5" /> {r.feedback_status === 'resubmission_requested' ? 'Resubmit Feedback' : 'Submit Feedback'}
                         </button>
                       )}
-                      {r.certificate_pdf_url && (
+                      {hasManualCert && (
+                        <a href={r.signed_manual_cert_url} target="_blank" rel="noreferrer" className="su-btn-secondary text-xs py-1.5 px-3 text-emerald-800 border-emerald-200">
+                          <Award className="w-3.5 h-3.5" /> Download Certificate <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {!hasManualCert && hasLegacyCert && (
                         <a href={r.certificate_pdf_url} download={r.certificate_filename || undefined} className="su-btn-secondary text-xs py-1.5 px-3 text-emerald-800 border-emerald-200">
                           <Award className="w-3.5 h-3.5" /> Download Certificate <ExternalLink className="w-3 h-3" />
                         </a>
@@ -299,7 +327,11 @@ export const MyEventPassPage: React.FC = () => {
               </div>
             </div>
             <div className="no-print flex gap-2">
-              <a href={passQrUrl} download={`${passReg.pass_id}_${passReg.prn_number}.png`} className="su-btn-primary flex-1 text-xs py-2"><Download className="w-4 h-4" /> Download Pass</a>
+              {passReg.signed_pass_pdf_url ? (
+                <a href={passReg.signed_pass_pdf_url} target="_blank" rel="noreferrer" className="su-btn-primary flex-1 text-xs py-2"><Download className="w-4 h-4" /> Download Pass PDF</a>
+              ) : (
+                <a href={passQrUrl} download={`${passReg.pass_id}_${passReg.prn_number}.png`} className="su-btn-primary flex-1 text-xs py-2"><Download className="w-4 h-4" /> Download QR</a>
+              )}
               <button onClick={() => window.print()} className="su-btn-secondary flex-1 text-xs py-2"><Printer className="w-4 h-4" /> Print</button>
             </div>
           </div>

@@ -193,13 +193,24 @@ export const EventsCatalogPage: React.FC = () => {
           {events.map((ev) => {
             const isRegistered = Boolean(ev.my_registration);
             const isFull = (ev.registered_count || 0) >= ev.max_participants;
-            const isOpenForReg = ['published', 'registration_open'].includes(ev.status) && !isFull;
+            const nowTs = Date.now();
+            const notStarted = ev.registration_start_date ? new Date(`${ev.registration_start_date}T00:00:00`).getTime() > nowTs : false;
+            const deadlinePassed = ev.registration_deadline ? new Date(`${ev.registration_deadline}T23:59:59`).getTime() < nowTs : false;
+            const isOpenForReg = ['published', 'registration_open'].includes(ev.status) && !isFull && !notStarted && !deadlinePassed;
+            const posterSrc = ev.poster_url || ev.banner_url;
+            const disabledLabel = isFull
+              ? 'Capacity Full'
+              : notStarted
+                ? `Opens ${ev.registration_start_date}`
+                : deadlinePassed
+                  ? 'Deadline Passed'
+                  : ev.status.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
             return (
               <article key={ev.id} className="su-card overflow-hidden flex flex-col hover:shadow-md transition-shadow">
-                {ev.banner_url ? (
-                  <img src={ev.banner_url} alt={ev.title} className="h-32 w-full object-cover" />
+                {posterSrc ? (
+                  <img src={posterSrc} alt={ev.title} className="h-44 w-full object-cover bg-slate-100" />
                 ) : (
-                  <div className="h-2" style={{ backgroundColor: ev.accent_color || '#1B365D' }} />
+                  <div className="h-2.5" style={{ backgroundColor: ev.accent_color || '#1B365D' }} />
                 )}
                 <div className="p-5 flex-1 flex flex-col">
                   <div className="flex items-start justify-between gap-2">
@@ -233,6 +244,7 @@ export const EventsCatalogPage: React.FC = () => {
                       <Users className="w-3.5 h-3.5 text-[#1B365D] shrink-0" />
                       <span>
                         {ev.registered_count || 0} / {ev.max_participants} registered
+                        {ev.registration_deadline ? ` • Reg. ends ${ev.registration_deadline}` : ''}
                       </span>
                     </div>
                   </div>
@@ -261,7 +273,7 @@ export const EventsCatalogPage: React.FC = () => {
                       </button>
                     ) : (
                       <button disabled className="su-btn-secondary flex-1 text-xs py-2 opacity-60">
-                        {isFull ? 'Capacity Full' : ev.status.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}
+                        {disabledLabel}
                       </button>
                     )}
                   </div>

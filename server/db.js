@@ -314,6 +314,8 @@ export function initDatabase() {
     ['attendance_finalized_by', 'ALTER TABLE events ADD COLUMN attendance_finalized_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
     ['department', "ALTER TABLE events ADD COLUMN department TEXT NOT NULL DEFAULT 'College of Engineering'"],
     ['banner_url', 'ALTER TABLE events ADD COLUMN banner_url TEXT'],
+    ['poster_url', 'ALTER TABLE events ADD COLUMN poster_url TEXT'],
+    ['poster_path', 'ALTER TABLE events ADD COLUMN poster_path TEXT'],
     ['lifecycle_status', "ALTER TABLE events ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'published'"],
     ['rules', "ALTER TABLE events ADD COLUMN rules TEXT NOT NULL DEFAULT ''"],
     ['coordinator_id', 'ALTER TABLE events ADD COLUMN coordinator_id INTEGER REFERENCES users(id) ON DELETE SET NULL'],
@@ -330,9 +332,50 @@ export function initDatabase() {
     ['pass_sms_attempts', 'ALTER TABLE event_registrations ADD COLUMN pass_sms_attempts INTEGER NOT NULL DEFAULT 0'],
     ['pass_sms_sent_at', 'ALTER TABLE event_registrations ADD COLUMN pass_sms_sent_at TEXT'],
     ['pass_sms_error', "ALTER TABLE event_registrations ADD COLUMN pass_sms_error TEXT NOT NULL DEFAULT ''"],
+    ['participation_status', "ALTER TABLE event_registrations ADD COLUMN participation_status TEXT NOT NULL DEFAULT 'REGISTERED'"],
+    ['whatsapp_pass_status', "ALTER TABLE event_registrations ADD COLUMN whatsapp_pass_status TEXT NOT NULL DEFAULT 'PASS_GENERATED'"],
+    ['whatsapp_pass_sent_at', 'ALTER TABLE event_registrations ADD COLUMN whatsapp_pass_sent_at TEXT'],
+    ['pass_pdf_url', 'ALTER TABLE event_registrations ADD COLUMN pass_pdf_url TEXT'],
+    ['pass_qr_url', 'ALTER TABLE event_registrations ADD COLUMN pass_qr_url TEXT'],
   ];
   for (const [col, sql] of erSmsMigrations) {
     if (!erSmsCols.has(col)) db.exec(sql);
+  }
+
+  // Dedicated Event Passes & Manual WhatsApp Delivery Tracking
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS event_passes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      pass_id TEXT NOT NULL UNIQUE,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      event_registration_id INTEGER NOT NULL UNIQUE REFERENCES event_registrations(id) ON DELETE CASCADE,
+      qr_token TEXT NOT NULL UNIQUE,
+      pdf_path TEXT NOT NULL DEFAULT '',
+      pdf_url TEXT NOT NULL DEFAULT '',
+      qr_path TEXT NOT NULL DEFAULT '',
+      qr_url TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'REVOKED')) DEFAULT 'ACTIVE',
+      whatsapp_status TEXT NOT NULL CHECK(whatsapp_status IN ('PASS_GENERATED', 'WHATSAPP_READY', 'MANUALLY_SENT', 'DELIVERY_NOT_CONFIRMED')) DEFAULT 'WHATSAPP_READY',
+      whatsapp_marked_sent_at TEXT,
+      whatsapp_marked_sent_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      revoked_at TEXT,
+      revoked_reason TEXT NOT NULL DEFAULT '',
+      generated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  // Safe idempotent migrations for manual_certificates (WhatsApp Certificate Delivery)
+  const mcCols = new Set(db.prepare('PRAGMA table_info(manual_certificates)').all().map((c) => c.name));
+  const mcMigrations = [
+    ['file_path', "ALTER TABLE manual_certificates ADD COLUMN file_path TEXT NOT NULL DEFAULT ''"],
+    ['whatsapp_status', "ALTER TABLE manual_certificates ADD COLUMN whatsapp_status TEXT NOT NULL DEFAULT 'UPLOADED'"],
+    ['whatsapp_marked_sent_at', 'ALTER TABLE manual_certificates ADD COLUMN whatsapp_marked_sent_at TEXT'],
+    ['whatsapp_marked_sent_by', 'ALTER TABLE manual_certificates ADD COLUMN whatsapp_marked_sent_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+    ['approved_at', 'ALTER TABLE manual_certificates ADD COLUMN approved_at TEXT'],
+    ['approved_by', 'ALTER TABLE manual_certificates ADD COLUMN approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+  ];
+  for (const [col, sql] of mcMigrations) {
+    if (!mcCols.has(col)) db.exec(sql);
   }
 
   // SMS Settings, SMS Delivery Logs, Login Rate Limiting & Admin Audit Logs

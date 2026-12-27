@@ -18,6 +18,7 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
   const { meta } = useAuth();
   const [form, setForm] = useState({
     full_name: '',
+    email: '',
     prn_number: '',
     department: 'College of Engineering',
     branch: 'CSE',
@@ -40,8 +41,12 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
+      setError('Please enter a valid Email Address.');
+      return;
+    }
     if (!/^\d{10}$/.test(form.mobile.trim())) {
-      setError('Please enter a valid 10-digit mobile number.');
+      setError('Please enter a valid 10-digit Mobile / WhatsApp number.');
       return;
     }
     setBusy(true);
@@ -71,21 +76,21 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
           <div className="rounded-xl bg-amber-50 border border-amber-200 p-5 text-center space-y-2">
             <CheckCircle2 className="w-10 h-10 text-amber-600 mx-auto" />
             <h3 className="text-base font-extrabold text-amber-950">
-              {submitted.message || 'Registration submitted successfully! Your registration is waiting for admin approval.'}
+              {submitted.message || 'Your registration has been submitted successfully. Please wait for admin approval.'}
             </h3>
             <div className="pt-1">
-              <StatusBadge status="pending" label="Pending Approval" />
+              <StatusBadge status="pending" label="PENDING_APPROVAL" />
             </div>
             <p className="text-xs text-slate-600 pt-2">
               Reference ID: <strong className="font-mono text-[#1B365D]">{submitted.registration?.registration_code}</strong>
               <br />
-              Once approved by the Admin, your unique <strong>Event Pass & QR Code</strong> will be sent by <strong>SMS</strong> to{' '}
-              <strong>{submitted.registration?.contact_number}</strong> and available in <strong>My Event Pass</strong>.
+              Once approved by the Admin, your official <strong>Event Pass PDF & QR Code</strong> will be generated and shared via <strong>WhatsApp</strong> to{' '}
+              <strong>+91 {submitted.registration?.contact_number}</strong> and available inside <strong>My Event Pass</strong>.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
             <Link to="/my-pass" onClick={onClose} className="su-btn-primary flex-1 text-xs py-2.5">
-              Check Status & Pass <ArrowRight className="w-4 h-4" />
+              View My Participation <ArrowRight className="w-4 h-4" />
             </Link>
             <button onClick={onClose} className="su-btn-secondary flex-1 text-xs py-2.5">
               Close
@@ -106,23 +111,17 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
               <label className="font-semibold text-slate-700 block mb-1">Full Name *</label>
               <input required value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} placeholder="Full name as per university records" className="su-input text-xs" />
             </div>
+            <div className="sm:col-span-2">
+              <label className="font-semibold text-slate-700 block mb-1">Email Address *</label>
+              <input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="student@sanjivani.edu.in" className="su-input text-xs" />
+            </div>
             <div>
               <label className="font-semibold text-slate-700 block mb-1">PRN Number *</label>
               <input required value={form.prn_number} onChange={(e) => setForm({ ...form, prn_number: e.target.value.toUpperCase() })} placeholder="e.g. SU25IBCSE025" className="su-input text-xs font-mono uppercase" />
             </div>
             <div>
-              <label className="font-semibold text-slate-700 block mb-1">Mobile Number *</label>
-              <input required maxLength={10} value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value.replace(/\D/g, '') })} placeholder="10-digit mobile" className="su-input text-xs font-mono" />
-            </div>
-            <div>
-              <label className="font-semibold text-slate-700 block mb-1">Year / Academic Class *</label>
-              <select required value={form.academic_year} onChange={(e) => setForm({ ...form, academic_year: e.target.value })} className="su-input text-xs">
-                <option value="FY (2026-27)">First Year (FY)</option>
-                <option value="SY (2026-27)">Second Year (SY)</option>
-                <option value="TY (2026-27)">Third Year (TY)</option>
-                <option value="B.Tech Final Year (2026-27)">Final Year (B.Tech)</option>
-                <option value="Integrated 5th Year (2026-27)">Integrated 5th Year</option>
-              </select>
+              <label className="font-semibold text-slate-700 block mb-1">Mobile / WhatsApp Number *</label>
+              <input required maxLength={10} value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value.replace(/\D/g, '') })} placeholder="10-digit WhatsApp number" className="su-input text-xs font-mono" />
             </div>
             <div>
               <label className="font-semibold text-slate-700 block mb-1">Department *</label>
@@ -136,9 +135,19 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
                 ))}
               </select>
             </div>
-            <div className="sm:col-span-2">
-              <label className="font-semibold text-slate-700 block mb-1">Selected Event</label>
-              <input readOnly value={event.title} className="su-input text-xs font-semibold" />
+            <div>
+              <label className="font-semibold text-slate-700 block mb-1">Year / Academic Class *</label>
+              <select required value={form.academic_year} onChange={(e) => setForm({ ...form, academic_year: e.target.value })} className="su-input text-xs">
+                <option value="FY (2026-27)">First Year (FY)</option>
+                <option value="SY (2026-27)">Second Year (SY)</option>
+                <option value="TY (2026-27)">Third Year (TY)</option>
+                <option value="B.Tech Final Year (2026-27)">Final Year (B.Tech)</option>
+                <option value="Integrated 5th Year (2026-27)">Integrated 5th Year</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700 block mb-1">Selected Event ID</label>
+              <input readOnly value={`#${event.id} – ${event.title}`} className="su-input text-xs font-semibold bg-slate-50" />
             </div>
           </div>
 

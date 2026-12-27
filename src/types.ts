@@ -111,6 +111,9 @@ export interface EventItem {
   venue: string;
   department?: string;
   banner_url?: string | null;
+  poster_url?: string | null;
+  poster_path?: string | null;
+  registration_start_date?: string | null;
   rules?: string;
   coordinator_id?: number | null;
   event_date: string;

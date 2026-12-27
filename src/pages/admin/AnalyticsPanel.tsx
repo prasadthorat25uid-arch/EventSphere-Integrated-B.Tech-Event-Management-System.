@@ -23,36 +23,23 @@ export const AnalyticsPanel: React.FC<AnalyticsProps> = ({ analytics, onJump }) 
 
   return (
     <div className="space-y-6">
-      {/* Live Production KPI Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          label="Total Events"
-          value={kpis.totalEvents}
-          sublabel={`${kpis.upcomingEventsCount ?? 0} upcoming • ${kpis.completedEventsCount ?? 0} completed`}
-          icon={<Cpu className="w-5 h-5" />}
-          accent="navy"
-        />
-        <StatCard
-          label="Total Registrations"
-          value={kpis.totalRegistrations}
-          sublabel={`${kpis.totalStudents} students • ${kpis.cseParticipation} CSE • ${kpis.aimlParticipation} AIML`}
-          icon={<Users className="w-5 h-5" />}
-          accent="indigo"
-        />
-        <StatCard
-          label="Present / Absent"
-          value={kpis.totalPresent}
-          sublabel={`${kpis.totalAbsent ?? 0} absent • ${kpis.pendingFeedback ?? 0} pending feedback`}
-          icon={<CheckCircle2 className="w-5 h-5" />}
-          accent="emerald"
-        />
-        <StatCard
-          label="Certificates Delivered"
-          value={kpis.certificatesDelivered ?? kpis.certificatesIssued}
-          sublabel={`${kpis.pendingCertificateUploads ?? 0} pending manual upload`}
-          icon={<Award className="w-5 h-5" />}
-          accent="gold"
-        />
+      {/* Complete 15 Real Supabase KPI Grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <StatCard label="Total Events" value={kpis.totalEvents} icon={<Cpu className="w-4 h-4" />} accent="navy" />
+        <StatCard label="Published Events" value={kpis.publishedEventsCount ?? kpis.upcomingEventsCount ?? 0} icon={<CheckCircle2 className="w-4 h-4" />} accent="emerald" />
+        <StatCard label="Draft Events" value={kpis.draftEventsCount ?? 0} icon={<Clock className="w-4 h-4" />} accent="teal" />
+        <StatCard label="Total Registrations" value={kpis.totalRegistrations} icon={<Users className="w-4 h-4" />} accent="indigo" />
+        <StatCard label="Pending Approvals" value={kpis.pendingApprovalsCount ?? 0} icon={<Clock className="w-4 h-4" />} accent="gold" />
+        <StatCard label="Approved Regs" value={kpis.approvedRegistrationsCount ?? 0} icon={<CheckCircle2 className="w-4 h-4" />} accent="emerald" />
+        <StatCard label="Rejected Regs" value={kpis.rejectedRegistrationsCount ?? 0} icon={<Users className="w-4 h-4" />} accent="rose" />
+        <StatCard label="Passes Generated" value={kpis.passesGeneratedCount ?? 0} icon={<Sparkles className="w-4 h-4" />} accent="navy" />
+        <StatCard label="Attendance Present" value={kpis.totalPresent} icon={<CheckCircle2 className="w-4 h-4" />} accent="emerald" />
+        <StatCard label="Attendance Absent" value={kpis.totalAbsent ?? 0} icon={<Users className="w-4 h-4" />} accent="rose" />
+        <StatCard label="Feedback Pending" value={kpis.pendingFeedback ?? 0} icon={<Clock className="w-4 h-4" />} accent="gold" />
+        <StatCard label="Feedback Approved" value={kpis.feedbackApprovedCount ?? 0} icon={<CheckCircle2 className="w-4 h-4" />} accent="emerald" />
+        <StatCard label="Successfully Completed" value={kpis.successfullyCompletedCount ?? 0} icon={<Award className="w-4 h-4" />} accent="indigo" />
+        <StatCard label="Certificates Uploaded" value={kpis.manualCertsUploaded ?? 0} icon={<Award className="w-4 h-4" />} accent="navy" />
+        <StatCard label="Certificates Sent" value={kpis.certificatesDelivered ?? 0} icon={<Sparkles className="w-4 h-4" />} accent="gold" />
       </div>
 
       {/* Action Alert Banner */}
