@@ -41,8 +41,16 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (form.full_name.trim().length < 2 || !/^[a-zA-Z\s.'-]+$/.test(form.full_name.trim())) {
+      setError('Please enter a valid Full Name (at least 2 characters).');
+      return;
+    }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) {
       setError('Please enter a valid Email Address.');
+      return;
+    }
+    if (!/^[A-Z0-9]{5,25}$/.test(form.prn_number.trim().toUpperCase())) {
+      setError('PRN Number must be 5–25 alphanumeric characters (e.g. SU25IBCSE025).');
       return;
     }
     if (!/^\d{10}$/.test(form.mobile.trim())) {

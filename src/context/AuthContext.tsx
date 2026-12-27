@@ -7,6 +7,7 @@ interface AuthContextValue {
   meta: MetaData | null;
   loading: boolean;
   login: (identifier: string, password: string) => Promise<User>;
+  loginWithPasswordOnly: (password: string) => Promise<User>;
   register: (payload: Record<string, any>) => Promise<User>;
   logout: () => void;
   refreshUser: () => Promise<void>;
@@ -57,6 +58,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return data.user;
   }, []);
 
+  const loginWithPasswordOnly = useCallback(async (password: string) => {
+    const data = await api<{ token: string; user: User }>('/api/admin/login-password', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+    setToken(data.token);
+    setUser(data.user);
+    return data.user;
+  }, []);
+
   const register = useCallback(
     async (payload: Record<string, any>) => {
       const data = await api<{ token: string; user: User }>('/api/auth/register', {
@@ -78,7 +89,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, meta, loading, login, register, logout, refreshUser, refreshMeta }}>
+    <AuthContext.Provider value={{ user, meta, loading, login, loginWithPasswordOnly, register, logout, refreshUser, refreshMeta }}>
       {children}
     </AuthContext.Provider>
   );

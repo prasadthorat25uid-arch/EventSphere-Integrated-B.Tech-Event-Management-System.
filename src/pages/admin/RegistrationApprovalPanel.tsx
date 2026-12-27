@@ -131,9 +131,10 @@ export const RegistrationApprovalPanel: React.FC<{
         </select>
         <select value={status} onChange={(e) => setStatus(e.target.value)} className="su-input text-xs">
           <option value="all">All Statuses</option>
-          <option value="pending_approval">Pending Approval</option>
-          <option value="approved">Approved</option>
-          <option value="rejected">Rejected</option>
+          <option value="pending_approval">PENDING_APPROVAL</option>
+          <option value="approved">APPROVED</option>
+          <option value="rejected">REJECTED</option>
+          <option value="cancelled">CANCELLED</option>
         </select>
       </div>
 
@@ -169,8 +170,8 @@ export const RegistrationApprovalPanel: React.FC<{
                 </td>
                 <td className="px-3 py-3">
                   <StatusBadge
-                    status={r.approval_status === 'approved' ? 'approved' : r.approval_status === 'rejected' ? 'rejected' : 'pending'}
-                    label={r.approval_status === 'pending_approval' ? 'PENDING_APPROVAL' : r.approval_status.toUpperCase()}
+                    status={r.registration_status === 'cancelled' && r.approval_status !== 'rejected' ? 'cancelled' : r.approval_status === 'approved' ? 'approved' : r.approval_status === 'rejected' ? 'rejected' : 'pending'}
+                    label={r.registration_status === 'cancelled' && r.approval_status !== 'rejected' ? 'CANCELLED' : r.approval_status === 'pending_approval' ? 'PENDING_APPROVAL' : r.approval_status.toUpperCase()}
                   />
                   {r.participation_status && (
                     <span className="block mt-1 text-[10px] font-bold text-[#1B365D]">{r.participation_status}</span>

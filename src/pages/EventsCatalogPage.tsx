@@ -60,6 +60,13 @@ export const EventsCatalogPage: React.FC = () => {
 
   useEffect(() => {
     loadEvents();
+    const onFocus = () => loadEvents();
+    const timer = window.setInterval(() => loadEvents(), 30000);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [loadEvents]);
 
   const handleCategoryChange = (val: string) => {
@@ -101,9 +108,12 @@ export const EventsCatalogPage: React.FC = () => {
             Department Event Catalog
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Browse and register across all 12 official Integrated B.Tech event categories.
+            Live database feed across all 12 official Integrated B.Tech event categories.
           </p>
         </div>
+        <button onClick={() => loadEvents()} disabled={loading} className="su-btn-secondary text-xs py-2">
+          {loading ? 'Refreshing…' : 'Refresh Live Events'}
+        </button>
       </div>
 
       {/* Filters */}
@@ -243,8 +253,11 @@ export const EventsCatalogPage: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <Users className="w-3.5 h-3.5 text-[#1B365D] shrink-0" />
                       <span>
-                        {ev.registered_count || 0} / {ev.max_participants} registered
-                        {ev.registration_deadline ? ` • Reg. ends ${ev.registration_deadline}` : ''}
+                        <strong className={isFull ? 'text-rose-700' : 'text-emerald-700'}>
+                          {Math.max(0, ev.max_participants - (ev.registered_count || 0))} seats left
+                        </strong>
+                        {' '}({ev.registered_count || 0}/{ev.max_participants})
+                        {ev.registration_deadline ? ` • Ends ${ev.registration_deadline}` : ''}
                       </span>
                     </div>
                   </div>

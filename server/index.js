@@ -503,6 +503,109 @@ app.post('/api/auth/register', (_req, res) => {
   });
 });
 
+// Password-only secure Admin / Main Admin / Coordinator login (no email/username exposed on screen).
+// Password is verified strictly against scrypt hashes or Supabase Auth on the backend; IP rate-limited.
+app.post('/api/admin/login-password', async (req, res) => {
+  try {
+    const password = String(req.body?.password || '');
+    if (!password) {
+      return res.status(400).json({ error: 'Admin password is required.' });
+    }
+
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+    const attemptKey = `pwd_only::${clientIp}`;
+    const attemptRow = db.prepare('SELECT * FROM login_attempts WHERE identifier_key = ?').get(attemptKey);
+    if (attemptRow?.locked_until && new Date(attemptRow.locked_until).getTime() > Date.now()) {
+      const waitMin = Math.max(1, Math.ceil((new Date(attemptRow.locked_until).getTime() - Date.now()) / 60000));
+      return res.status(429).json({
+        error: `Too many failed password attempts. Temporarily locked for ${waitMin} minute(s).`,
+        code: 'LOGIN_LOCKED',
+      });
+    }
+
+    const staffUsers = db
+      .prepare(
+        `SELECT u.*, b.code as branch_code, b.name as branch_name
+         FROM users u
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE u.role IN ('admin', 'coordinator') AND u.is_active = 1
+         ORDER BY CASE WHEN LOWER(u.email) = LOWER(?) THEN 0 WHEN u.role = 'admin' THEN 1 ELSE 2 END`
+      )
+      .all(AUTHORIZED_HOD_EMAIL);
+
+    let matchedUser = null;
+    let authProvider = 'local_scrypt';
+
+    // 1. Check HOD via Supabase Auth when configured
+    const sbConfig = getSupabaseConfig();
+    if (sbConfig.configured) {
+      const sbRes = await verifyViaSupabaseAuth(AUTHORIZED_HOD_EMAIL, password);
+      if (sbRes.ok) {
+        matchedUser = staffUsers.find((u) => String(u.email || '').toLowerCase() === AUTHORIZED_HOD_EMAIL) || staffUsers[0] || null;
+        authProvider = 'supabase_auth';
+      }
+    }
+
+    // 2. Check active staff accounts against securely stored scrypt password hashes
+    if (!matchedUser) {
+      for (const candidate of staffUsers) {
+        if (verifyPassword(password, candidate.password_hash)) {
+          matchedUser = candidate;
+          authProvider = 'local_scrypt';
+          break;
+        }
+      }
+    }
+
+    if (!matchedUser) {
+      const prev = attemptRow && (!attemptRow.locked_until || new Date(attemptRow.locked_until).getTime() <= Date.now())
+        ? Number(attemptRow.attempts || 0)
+        : 0;
+      const next = prev + 1;
+      const lockUntil = next >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+      db.prepare(
+        `INSERT INTO login_attempts (identifier_key, ip, attempts, locked_until, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(identifier_key) DO UPDATE SET ip=excluded.ip, attempts=excluded.attempts, locked_until=excluded.locked_until, updated_at=datetime('now')`
+      ).run(attemptKey, clientIp, next, lockUntil);
+      return res.status(lockUntil ? 429 : 401).json({
+        error: lockUntil
+          ? 'Too many failed password attempts. Access temporarily locked for 15 minutes.'
+          : `Incorrect admin password. (${Math.max(0, 5 - next)} attempt(s) remaining before lockout.)`,
+        code: lockUntil ? 'LOGIN_LOCKED' : 'INVALID_CREDENTIALS',
+      });
+    }
+
+    if (matchedUser.activation_status === 'deactivated') {
+      return res.status(403).json({ error: 'This admin account has been deactivated.' });
+    }
+
+    db.prepare('DELETE FROM login_attempts WHERE identifier_key = ?').run(attemptKey);
+    db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(matchedUser.id);
+    const freshUser = getUserById(matchedUser.id);
+    const token = signToken({ sub: freshUser.id, role: freshUser.role, tv: freshUser.token_version || 1 });
+    setSessionCookie(res, token);
+    recordAdminAudit(freshUser, 'admin_password_only_login', 'user', freshUser.id, `Signed in via ${authProvider} from ${clientIp}`);
+
+    const coordCount = db.prepare('SELECT COUNT(*) as c FROM event_coordinators WHERE user_id = ?').get(freshUser.id).c;
+    const isSuperAdmin =
+      freshUser.role === 'admin' && String(freshUser.email || '').toLowerCase() === AUTHORIZED_HOD_EMAIL;
+
+    res.json({
+      token,
+      auth_provider: authProvider,
+      user: {
+        ...formatUser(freshUser),
+        super_admin: isSuperAdmin,
+        coordinated_events_count: coordCount,
+      },
+    });
+  } catch (err) {
+    console.error('Password-only login error:', err);
+    res.status(500).json({ error: 'Authentication service encountered an error. Access denied.' });
+  }
+});
+
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { identifier, email, password } = req.body || {};
@@ -1224,24 +1327,29 @@ app.post('/api/registrations/direct', async (req, res) => {
     });
   }
   const currentRegs = db
-    .prepare("SELECT COUNT(*) as c FROM event_registrations WHERE event_id = ? AND approval_status != 'rejected'")
+    .prepare("SELECT COUNT(*) as c FROM event_registrations WHERE event_id = ? AND approval_status NOT IN ('rejected', 'cancelled') AND registration_status != 'cancelled'")
     .get(eventId).c;
   if (currentRegs >= Number(event.max_participants || 100)) {
     return res.status(409).json({
       error: `Registration capacity (${event.max_participants}) is full for "${event.title}".`,
     });
   }
-  if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
+  const cleanName = String(full_name || '').trim();
+  if (cleanName.length < 2 || !/^[a-zA-Z\s.'-]+$/.test(cleanName)) {
+    return res.status(400).json({ error: 'Please enter a valid Full Name (at least 2 characters).' });
+  }
   if (!email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
     return res.status(400).json({ error: 'Valid Email Address is required.' });
   }
-  if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
+  const cleanPrn = String(prn_number || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{5,25}$/.test(cleanPrn)) {
+    return res.status(400).json({ error: 'PRN Number must be 5–25 alphanumeric characters (e.g. SU25IBCSE025).' });
+  }
   if (!branch?.trim()) return res.status(400).json({ error: 'Branch is required.' });
   if (!mobile?.trim() || !/^\d{10}$/.test(String(mobile).trim())) {
     return res.status(400).json({ error: 'Valid 10-digit Mobile / WhatsApp Number is required.' });
   }
 
-  const cleanPrn = String(prn_number).trim().toUpperCase();
   const cleanEmail = String(email).trim().toLowerCase();
 
   const dup = db
@@ -1311,8 +1419,12 @@ app.get('/api/admin/event-registrations', requireAuth, requireRole('admin', 'coo
     params.push(Number(event_id));
   }
   if (approval_status && approval_status !== 'all') {
-    where.push('er.approval_status = ?');
-    params.push(approval_status);
+    if (approval_status.toLowerCase() === 'cancelled') {
+      where.push("(er.registration_status = 'cancelled' AND er.approval_status != 'rejected')");
+    } else {
+      where.push('er.approval_status = ?');
+      params.push(approval_status.toLowerCase());
+    }
   }
   if (department && department !== 'all') {
     where.push('er.department = ?');
