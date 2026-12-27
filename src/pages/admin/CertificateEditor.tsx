@@ -188,6 +188,19 @@ export const CertificateEditor: React.FC<EditorProps> = ({ initial, events, onSa
     setSelectedId(id);
   };
 
+  const addSibsaLogo = () => {
+    const id = `el-sibsa-${Date.now()}`;
+    const el: StudioElement = {
+      id,
+      type: 'image',
+      label: 'SIBSA Committee Logo',
+      src: '/branding/sibsa-logo.png',
+      x: 80, y: 5, w: 12, h: 16,
+    };
+    setTpl((prev) => ({ ...prev, elements: [...(prev.elements || []), el] }));
+    setSelectedId(id);
+  };
+
   const addQr = () => {
     const id = `el-qr-${Date.now()}`;
     const el: StudioElement = { id, type: 'qr', label: 'QR Verification Code', x: 8, y: 74, w: 12, h: 17 };
@@ -470,7 +483,8 @@ export const CertificateEditor: React.FC<EditorProps> = ({ initial, events, onSa
             <div className="grid grid-cols-2 gap-2">
               <button onClick={addText} className="su-btn-secondary text-xs py-2 px-2"><Type className="w-3.5 h-3.5" /> Text</button>
               <button onClick={addQr} className="su-btn-secondary text-xs py-2 px-2"><QrCode className="w-3.5 h-3.5" /> QR Code</button>
-              <button onClick={addUnivLogo} className="su-btn-secondary text-xs py-2 px-2 col-span-2"><Award className="w-3.5 h-3.5" /> Official Univ. Logo</button>
+              <button onClick={addUnivLogo} className="su-btn-secondary text-xs py-2 px-2"><Award className="w-3.5 h-3.5" /> Univ. Logo</button>
+              <button onClick={addSibsaLogo} className="su-btn-secondary text-xs py-2 px-2"><ImageIcon className="w-3.5 h-3.5" /> SIBSA Logo</button>
               <label className="su-btn-secondary text-xs py-2 px-2 cursor-pointer">
                 <ImageIcon className="w-3.5 h-3.5" /> Dept Logo
                 <input type="file" accept="image/png,image/jpeg" className="hidden" onChange={(e) => e.target.files?.[0] && uploadAsset(e.target.files[0], 'logo', 'Department Logo')} />

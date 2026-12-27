@@ -673,6 +673,7 @@ function seedDatabase() {
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
   const clubsSeed = [
+    ['SIBSA', "Sanjivani Integrated B.Tech Students' Association (SIBSA)", 'Department-Level Committee', 'Official apex student-led committee of the Department of Integrated B.Tech coordinating flagship technical, academic, cultural, and sports initiatives.', 'Sachin Babulal Jadhav', 'SIBSA President', 320],
     ['SU-COD', 'CodeForge Developers Club', 'Technical & Coding', 'Competitive programming, open-source sprints, and peer mentorship for Integrated B.Tech students.', 'Prof. Milind Pawar', 'Aarav Patil', 142],
     ['SU-AIML', 'NeuralNex AI & ML Society', 'Artificial Intelligence', 'Deep learning study jams, generative AI labs, and Kaggle research challenges.', 'Prof. Sneha Deshmukh', 'Diya Sharma', 128],
     ['SU-CYB', 'CyberShield Security Guild', 'Cybersecurity', 'Capture the Flag (CTF) teams, ethical hacking workshops, and network defense drills.', 'Prof. Vivek Gokhale', 'Pranav Shinde', 86],

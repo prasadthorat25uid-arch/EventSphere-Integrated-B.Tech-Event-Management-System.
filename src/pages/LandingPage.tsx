@@ -25,7 +25,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api';
 import type { EventItem } from '../types';
-import { INSTITUTION } from '../components/UniversityBrand';
+import { INSTITUTION, SibsaLogo } from '../components/UniversityBrand';
 import { StatusBadge } from '../components/Ui';
 
 const CATEGORY_ICONS: Record<string, React.ReactNode> = {
@@ -286,13 +286,38 @@ export const LandingPage: React.FC = () => {
               Department Clubs & Committees
             </h2>
           </div>
+
+          {/* Featured Official Department-Level Committee: SIBSA */}
+          <div className="su-card mb-6 p-6 border-l-4 border-l-[#1B365D] flex flex-col sm:flex-row items-center gap-5 bg-gradient-to-r from-white to-slate-50">
+            <SibsaLogo className="h-24 w-24 shrink-0 shadow-sm border border-slate-200 bg-white p-1" />
+            <div className="text-center sm:text-left space-y-1.5 flex-1">
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                <span className="rounded-md bg-[#1B365D] px-2.5 py-0.5 text-[11px] font-bold text-white">
+                  SIBSA
+                </span>
+                <span className="rounded-md bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-800">
+                  Official Department-Level Committee
+                </span>
+              </div>
+              <h3 className="text-lg sm:text-xl font-extrabold text-[#1B365D]">
+                Sanjivani Integrated B.Tech Students&apos; Association (SIBSA)
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-600 max-w-3xl">
+                The apex student-led department committee under the Department of Integrated B.Tech, School of Engineering and Technology, Sanjivani University — coordinating flagship technical, coding, AI/ML, research, cultural, and sports initiatives across all Integrated B.Tech branches.
+              </p>
+            </div>
+          </div>
+
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
             {meta.clubs.map((club) => (
               <div key={club.id} className="su-card p-5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="rounded-md bg-[#1B365D]/10 px-2 py-0.5 text-[11px] font-bold text-[#1B365D]">
-                    {club.code}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {club.code === 'SIBSA' && <SibsaLogo className="h-7 w-7 border border-slate-200 bg-white" />}
+                    <span className="rounded-md bg-[#1B365D]/10 px-2 py-0.5 text-[11px] font-bold text-[#1B365D]">
+                      {club.code}
+                    </span>
+                  </div>
                   <span className="text-xs font-medium text-slate-500">{club.member_count} members</span>
                 </div>
                 <h3 className="text-base font-bold text-slate-900">{club.name}</h3>

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Printer, Download, ExternalLink, ShieldCheck } from 'lucide-react';
 import { Modal } from './Ui';
-import { INSTITUTION, UniversityLogo } from './UniversityBrand';
+import { INSTITUTION, UniversityLogo, SibsaLogo } from './UniversityBrand';
 import type { Certificate } from '../types';
 
 export const CertificateModal: React.FC<{
@@ -79,7 +79,11 @@ export const CertificateModal: React.FC<{
         <div className="absolute bottom-0 right-0 w-24 h-2 bg-[#D97706]" />
 
         <div className="text-center">
-          <UniversityLogo className="h-14 sm:h-16 mx-auto" />
+          <div className="inline-flex items-center justify-center gap-5">
+            <UniversityLogo className="h-14 sm:h-16" />
+            <div className="h-12 w-px bg-slate-200" />
+            <SibsaLogo className="h-14 w-14 sm:h-16 sm:w-16" />
+          </div>
           <p className="mt-2 text-xs sm:text-sm font-bold tracking-[0.14em] text-[#1B365D]">
             {INSTITUTION.college}
           </p>

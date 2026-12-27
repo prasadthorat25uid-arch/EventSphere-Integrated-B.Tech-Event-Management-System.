@@ -1,13 +1,17 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { INSTITUTION, UniversityLogo } from './UniversityBrand';
+import { INSTITUTION, UniversityLogo, SibsaLogo } from './UniversityBrand';
 
 export const Footer: React.FC = () => (
   <footer className="no-print bg-white border-t border-slate-200 mt-auto">
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-          <UniversityLogo className="h-10" />
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3.5">
+          <div className="flex items-center gap-3">
+            <UniversityLogo className="h-10" />
+            <div className="h-9 w-px bg-slate-200" />
+            <SibsaLogo className="h-11 w-11" />
+          </div>
           <div className="sm:border-l sm:border-slate-200 sm:pl-4">
             <p className="text-xs font-bold tracking-wider text-[#1B365D]">
               {INSTITUTION.college}
@@ -15,8 +19,8 @@ export const Footer: React.FC = () => (
             <p className="text-xs font-medium text-slate-600">
               {INSTITUTION.department}
             </p>
-            <p className="text-[11px] text-slate-500 mt-0.5">
-              {INSTITUTION.fullName}
+            <p className="text-[11px] font-semibold text-[#D97706] mt-0.5">
+              {INSTITUTION.association}
             </p>
           </div>
         </div>
