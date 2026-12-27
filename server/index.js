@@ -643,24 +643,39 @@ app.patch('/api/auth/profile', requireAuth, (req, res) => {
 // ========================
 // EVENTS (PUBLIC + STUDENT)
 // ========================
+const LIFECYCLE_STATUSES = [
+  'draft',
+  'published',
+  'registration_open',
+  'registration_closed',
+  'ongoing',
+  'completed',
+  'cancelled',
+];
+
+function mapLifecycleToBaseStatus(lc) {
+  if (lc === 'draft') return 'draft';
+  if (lc === 'completed') return 'completed';
+  if (lc === 'cancelled') return 'cancelled';
+  return 'published';
+}
+
 app.get('/api/events', optionalAuth, (req, res) => {
-  const { category, status, search, branch, club_id } = req.query;
+  const { category, status, search, branch, club_id, sort } = req.query;
   const where = [];
   const params = [];
 
-  if (req.user?.role === 'admin' && status) {
-    if (status !== 'all') {
-      where.push('e.status = ?');
+  if (req.user?.role === 'admin') {
+    if (status && status !== 'all') {
+      where.push('COALESCE(e.lifecycle_status, e.status) = ?');
       params.push(status);
     }
-  } else if (req.user?.role === 'admin' && !status) {
-    // admin gets all by default
   } else {
-    if (status && ['published', 'completed'].includes(status)) {
-      where.push('e.status = ?');
+    if (status && status !== 'all' && status !== 'draft') {
+      where.push('COALESCE(e.lifecycle_status, e.status) = ?');
       params.push(status);
     } else {
-      where.push("e.status IN ('published', 'completed')");
+      where.push("COALESCE(e.lifecycle_status, e.status) != 'draft'");
     }
   }
 
@@ -678,16 +693,30 @@ app.get('/api/events', optionalAuth, (req, res) => {
     params.push(q, q, q, q);
   }
 
+  let orderSql = `
+    CASE COALESCE(e.lifecycle_status, e.status)
+      WHEN 'registration_open' THEN 0
+      WHEN 'published' THEN 1
+      WHEN 'ongoing' THEN 2
+      WHEN 'registration_closed' THEN 3
+      WHEN 'completed' THEN 4
+      WHEN 'draft' THEN 5
+      ELSE 6
+    END, e.event_date ASC`;
+  if (sort === 'date_desc') orderSql = 'e.event_date DESC';
+  else if (sort === 'title') orderSql = 'e.title ASC';
+  else if (sort === 'popular') orderSql = 'registered_count DESC, e.event_date ASC';
+
   const sql = `
-    SELECT e.*, c.name as club_name, c.code as club_code,
-           (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'registered') as registered_count,
-           (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.attendance_status = 'present') as attended_count
+    SELECT e.*,
+           COALESCE(e.lifecycle_status, e.status) as status,
+           c.name as club_name, c.code as club_code,
+           (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id = e.id AND er.approval_status != 'rejected') as registered_count,
+           (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id = e.id AND er.attendance_status = 'present') as attended_count
     FROM events e
     LEFT JOIN clubs c ON c.id = e.club_id
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY
-      CASE e.status WHEN 'published' THEN 0 WHEN 'completed' THEN 1 WHEN 'draft' THEN 2 ELSE 3 END,
-      e.event_date ASC
+    ORDER BY ${orderSql}
   `;
 
   let rows = db.prepare(sql).all(...params);
@@ -974,8 +1003,27 @@ app.post('/api/registrations/direct', (req, res) => {
 
   const eventId = Number(event_id);
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
-  if (!event || event.status !== 'published') {
-    return res.status(404).json({ error: 'Selected event is not currently open for registration.' });
+  if (!event) {
+    return res.status(404).json({ error: 'Selected event does not exist.' });
+  }
+  const lc = event.lifecycle_status || event.status;
+  if (!['published', 'registration_open'].includes(lc)) {
+    return res.status(400).json({
+      error: `Registration is currently closed for "${event.title}" (status: ${lc.replace(/_/g, ' ')}).`,
+    });
+  }
+  if (event.registration_deadline && new Date(`${event.registration_deadline}T23:59:59`).getTime() < Date.now()) {
+    return res.status(400).json({
+      error: `Registration deadline (${event.registration_deadline}) has passed for "${event.title}".`,
+    });
+  }
+  const currentRegs = db
+    .prepare("SELECT COUNT(*) as c FROM event_registrations WHERE event_id = ? AND approval_status != 'rejected'")
+    .get(eventId).c;
+  if (currentRegs >= Number(event.max_participants || 100)) {
+    return res.status(409).json({
+      error: `Registration capacity (${event.max_participants}) is full for "${event.title}".`,
+    });
   }
   if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
   if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
@@ -1016,7 +1064,7 @@ app.post('/api/registrations/direct', (req, res) => {
 
   res.status(201).json({
     success: true,
-    message: 'Registration submitted successfully. Waiting for admin approval.',
+    message: 'Registration submitted successfully! Your registration is waiting for admin approval.',
     registration: db.prepare('SELECT id, registration_code, event_id, full_name, prn_number, email, department, branch, approval_status, attendance_status, created_at FROM event_registrations WHERE id = ?').get(Number(ins.lastInsertRowid)),
   });
 });
@@ -1071,6 +1119,17 @@ app.post('/api/admin/event-registrations/:id/approve', requireAuth, requireRole(
     .prepare('SELECT er.*, e.title as event_title, e.event_date, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
     .get(id);
   if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+  if (reg.approval_status === 'approved' && reg.pass_id && reg.qr_token && !reg.qr_token.startsWith('PENDING-')) {
+    return res.json({
+      success: true,
+      alreadyApproved: true,
+      pass_id: reg.pass_id,
+      qr_token: reg.qr_token,
+      pass_email_status: reg.pass_email_status,
+      simulated_email: true,
+      registration: reg,
+    });
+  }
 
   const passId = reg.pass_id || `PASS-${reg.registration_code}`;
   const qrToken = reg.qr_token && !reg.qr_token.startsWith('PENDING-')
@@ -1499,8 +1558,27 @@ app.post('/api/event-auth/request-otp', (req, res) => {
 
   const eventId = Number(event_id);
   const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
-  if (!event || event.status !== 'published') {
-    return res.status(404).json({ error: 'Selected event is not currently open for registration.' });
+  if (!event) {
+    return res.status(404).json({ error: 'Selected event does not exist.' });
+  }
+  const lc = event.lifecycle_status || event.status;
+  if (!['published', 'registration_open'].includes(lc)) {
+    return res.status(400).json({
+      error: `Registration is currently closed for "${event.title}" (status: ${lc.replace(/_/g, ' ')}).`,
+    });
+  }
+  if (event.registration_deadline && new Date(`${event.registration_deadline}T23:59:59`).getTime() < Date.now()) {
+    return res.status(400).json({
+      error: `Registration deadline (${event.registration_deadline}) has passed for "${event.title}".`,
+    });
+  }
+  const currentRegs = db
+    .prepare("SELECT COUNT(*) as c FROM event_registrations WHERE event_id = ? AND approval_status != 'rejected'")
+    .get(eventId).c;
+  if (currentRegs >= Number(event.max_participants || 100)) {
+    return res.status(409).json({
+      error: `Registration capacity (${event.max_participants}) is full for "${event.title}".`,
+    });
   }
   if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
   if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
@@ -1856,6 +1934,7 @@ app.get('/api/events/:id/roster', requireAuth, (req, res) => {
 
 app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
   const qrToken = String(req.body?.qr_token || '').trim();
+  const expectedEventId = req.body?.expected_event_id ? Number(req.body.expected_event_id) : null;
   if (!qrToken) return res.status(400).json({ error: 'QR pass token is required.' });
 
   const reg = db
@@ -1905,6 +1984,17 @@ app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
   if (evReg.approval_status && evReg.approval_status !== 'approved') {
     return res.status(403).json({
       error: `Pass is not valid yet: registration for ${evReg.full_name} (${evReg.prn_number}) is "${evReg.approval_status.replace(/_/g, ' ')}". Only Admin-Approved passes can be scanned.`,
+    });
+  }
+  if (expectedEventId && Number(evReg.event_id) !== expectedEventId) {
+    return res.status(400).json({
+      error: `Wrong event pass! This pass belongs to "${evReg.event_title}", not the currently selected event.`,
+    });
+  }
+  if (evReg.attendance_status === 'present') {
+    return res.status(409).json({
+      error: `Duplicate scan rejected: ${evReg.full_name} (${evReg.prn_number}) was already marked Present.`,
+      alreadyPresent: true,
     });
   }
   if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, evReg.event_id)) {
@@ -2789,9 +2879,9 @@ app.get('/api/admin/analytics', requireAuth, requireRole('admin'), (_req, res) =
   const pendingCertificates = db.prepare("SELECT COUNT(*) as c FROM certificates WHERE status = 'pending'").get().c;
   const pendingPhotos = db.prepare("SELECT COUNT(*) as c FROM participation_photos WHERE status = 'pending'").get().c;
   const totalEvents = db.prepare('SELECT COUNT(*) as c FROM events').get().c;
-  const upcomingEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE status = 'published'").get().c;
-  const completedEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE status = 'completed'").get().c;
-  const totalRegistrations = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE registration_status = 'confirmed'").get().c;
+  const upcomingEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE COALESCE(lifecycle_status, status) IN ('published', 'registration_open', 'ongoing')").get().c;
+  const completedEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE COALESCE(lifecycle_status, status) = 'completed'").get().c;
+  const totalRegistrations = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status != 'rejected'").get().c;
   const totalPresent = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE attendance_status = 'present'").get().c;
   const totalAbsent = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE attendance_status = 'absent'").get().c;
   const feedbackCount = db.prepare('SELECT COUNT(*) as c FROM event_feedback').get().c;
@@ -2830,12 +2920,12 @@ app.get('/api/admin/analytics', requireAuth, requireRole('admin'), (_req, res) =
 
   const eventAttendance = db
     .prepare(
-      `SELECT e.id, e.title, e.category, e.status,
-              COUNT(r.id) as registered,
-              SUM(CASE WHEN r.attendance_status = 'present' THEN 1 ELSE 0 END) as present,
-              SUM(CASE WHEN r.attendance_status = 'absent' THEN 1 ELSE 0 END) as absent
+      `SELECT e.id, e.title, e.category, COALESCE(e.lifecycle_status, e.status) as status,
+              COUNT(er.id) as registered,
+              SUM(CASE WHEN er.attendance_status = 'present' THEN 1 ELSE 0 END) as present,
+              SUM(CASE WHEN er.attendance_status = 'absent' THEN 1 ELSE 0 END) as absent
        FROM events e
-       LEFT JOIN registrations r ON r.event_id = e.id AND r.status = 'registered'
+       LEFT JOIN event_registrations er ON er.event_id = e.id AND er.approval_status != 'rejected'
        GROUP BY e.id
        ORDER BY registered DESC
        LIMIT 10`
@@ -2906,6 +2996,7 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
     category,
     description,
     venue,
+    department = 'College of Engineering',
     event_date,
     start_time,
     end_time,
@@ -2915,21 +3006,38 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
     eligible_branches,
     eligible_semesters,
     accent_color,
+    banner_url,
     certificate_signatory_name,
     certificate_signatory_title,
     status = 'published',
   } = req.body || {};
 
   if (!title?.trim() || !category || !venue?.trim() || !event_date) {
-    return res.status(400).json({ error: 'Title, category, venue, and event date are required.' });
+    return res.status(400).json({ error: 'Event Name, Category, Venue, and Event Date are required.' });
   }
+  const deadline = registration_deadline || event_date;
+  if (deadline > event_date) {
+    return res.status(400).json({ error: 'Registration deadline cannot be after the event date.' });
+  }
+  const sTime = start_time || '10:00';
+  const eTime = end_time || '13:00';
+  if (eTime <= sTime) {
+    return res.status(400).json({ error: 'End time must be after start time.' });
+  }
+  const cap = Number(max_participants) || 100;
+  if (cap < 1 || cap > 10000) {
+    return res.status(400).json({ error: 'Maximum participants must be between 1 and 10,000.' });
+  }
+  const lcStatus = LIFECYCLE_STATUSES.includes(status) ? status : 'published';
+  const baseStatus = mapLifecycleToBaseStatus(lcStatus);
+
   const result = db
     .prepare(
       `INSERT INTO events (
-        title, slug, category, description, venue, event_date, start_time, end_time,
+        title, slug, category, description, venue, department, event_date, start_time, end_time,
         registration_deadline, max_participants, club_id, eligible_branches, eligible_semesters,
-        accent_color, certificate_signatory_name, certificate_signatory_title, status, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        accent_color, banner_url, certificate_signatory_name, certificate_signatory_title, status, lifecycle_status, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       title.trim(),
@@ -2937,22 +3045,33 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
       category,
       (description || '').trim(),
       venue.trim(),
+      String(department || 'College of Engineering').trim(),
       event_date,
-      start_time || '10:00',
-      end_time || '13:00',
-      registration_deadline || event_date,
-      Math.max(1, Number(max_participants) || 100),
+      sTime,
+      eTime,
+      deadline,
+      cap,
       club_id ? Number(club_id) : null,
       JSON.stringify(Array.isArray(eligible_branches) ? eligible_branches : []),
       JSON.stringify(Array.isArray(eligible_semesters) ? eligible_semesters : []),
       accent_color || '#1B365D',
+      banner_url || null,
       certificate_signatory_name?.trim() || 'Sachin Babulal Jadhav',
       certificate_signatory_title?.trim() || 'Head of Department of Integrated Bachelor of Technology',
-      ['draft', 'published', 'completed', 'cancelled'].includes(status) ? status : 'published',
+      baseStatus,
+      lcStatus,
       req.user.id
     );
-  const created = db.prepare('SELECT * FROM events WHERE id = ?').get(Number(result.lastInsertRowid));
+  const created = db.prepare('SELECT *, COALESCE(lifecycle_status, status) as status FROM events WHERE id = ?').get(Number(result.lastInsertRowid));
   res.status(201).json({ event: created });
+});
+
+app.post('/api/admin/events/:id/banner', requireAuth, requireRole('admin'), uploadParticipationPhoto.single('banner'), (req, res) => {
+  const eventId = Number(req.params.id);
+  if (!req.file) return res.status(400).json({ error: 'Please upload a PNG, JPG, or WebP banner image.' });
+  const url = `/api/files/photos/${req.file.filename}`;
+  db.prepare('UPDATE events SET banner_url = ? WHERE id = ?').run(url, eventId);
+  res.json({ banner_url: url });
 });
 
 app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res) => {
@@ -2961,37 +3080,77 @@ app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res)
   if (!existing) return res.status(404).json({ error: 'Event not found.' });
 
   const b = req.body || {};
+  const nextDate = b.event_date ?? existing.event_date;
+  const nextDeadline = b.registration_deadline ?? existing.registration_deadline;
+  if (nextDeadline && nextDate && nextDeadline > nextDate) {
+    return res.status(400).json({ error: 'Registration deadline cannot be after the event date.' });
+  }
+  const nextStart = b.start_time ?? existing.start_time;
+  const nextEnd = b.end_time ?? existing.end_time;
+  if (nextStart && nextEnd && nextEnd <= nextStart) {
+    return res.status(400).json({ error: 'End time must be after start time.' });
+  }
+  const nextCap = b.max_participants !== undefined ? Number(b.max_participants) : Number(existing.max_participants);
+  if (!Number.isFinite(nextCap) || nextCap < 1 || nextCap > 10000) {
+    return res.status(400).json({ error: 'Maximum participants must be between 1 and 10,000.' });
+  }
+  const lcStatus = b.status && LIFECYCLE_STATUSES.includes(b.status)
+    ? b.status
+    : (existing.lifecycle_status || existing.status);
+  const baseStatus = mapLifecycleToBaseStatus(lcStatus);
+
   db.prepare(
     `UPDATE events SET
-      title = ?, category = ?, description = ?, venue = ?, event_date = ?, start_time = ?, end_time = ?,
+      title = ?, category = ?, description = ?, venue = ?, department = ?, event_date = ?, start_time = ?, end_time = ?,
       registration_deadline = ?, max_participants = ?, club_id = ?, eligible_branches = ?, eligible_semesters = ?,
-      accent_color = ?, certificate_signatory_name = ?, certificate_signatory_title = ?, status = ?
+      accent_color = ?, banner_url = ?, certificate_signatory_name = ?, certificate_signatory_title = ?, status = ?, lifecycle_status = ?
      WHERE id = ?`
   ).run(
     b.title?.trim() ?? existing.title,
     b.category ?? existing.category,
     b.description?.trim() ?? existing.description,
     b.venue?.trim() ?? existing.venue,
-    b.event_date ?? existing.event_date,
-    b.start_time ?? existing.start_time,
-    b.end_time ?? existing.end_time,
-    b.registration_deadline ?? existing.registration_deadline,
-    b.max_participants ? Math.max(1, Number(b.max_participants)) : existing.max_participants,
+    b.department?.trim() ?? existing.department ?? 'College of Engineering',
+    nextDate,
+    nextStart,
+    nextEnd,
+    nextDeadline,
+    Math.floor(nextCap),
     b.club_id === '' || b.club_id === null ? null : b.club_id ? Number(b.club_id) : existing.club_id,
     Array.isArray(b.eligible_branches) ? JSON.stringify(b.eligible_branches) : existing.eligible_branches,
     Array.isArray(b.eligible_semesters) ? JSON.stringify(b.eligible_semesters) : existing.eligible_semesters,
     b.accent_color ?? existing.accent_color,
+    b.banner_url !== undefined ? (b.banner_url || null) : existing.banner_url,
     b.certificate_signatory_name ?? existing.certificate_signatory_name,
     b.certificate_signatory_title ?? existing.certificate_signatory_title,
-    ['draft', 'published', 'completed', 'cancelled'].includes(b.status) ? b.status : existing.status,
+    baseStatus,
+    lcStatus,
     id
   );
-  res.json({ event: db.prepare('SELECT * FROM events WHERE id = ?').get(id) });
+  res.json({ event: db.prepare('SELECT *, COALESCE(lifecycle_status, status) as status FROM events WHERE id = ?').get(id) });
 });
 
 app.delete('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res) => {
-  db.prepare('DELETE FROM events WHERE id = ?').run(Number(req.params.id));
-  res.json({ success: true });
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT id, title FROM events WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Event not found.' });
+
+  const regCount = db.prepare('SELECT COUNT(*) as c FROM event_registrations WHERE event_id = ?').get(id).c
+    + db.prepare('SELECT COUNT(*) as c FROM registrations WHERE event_id = ?').get(id).c;
+  const certCount = db.prepare('SELECT COUNT(*) as c FROM issued_certificates_v2 WHERE event_id = ?').get(id).c;
+
+  if (regCount > 0 || certCount > 0) {
+    // Preserve registration, attendance & certificate history by cancelling instead of deleting!
+    db.prepare("UPDATE events SET status = 'cancelled', lifecycle_status = 'cancelled' WHERE id = ?").run(id);
+    return res.json({
+      success: true,
+      archived: true,
+      message: `"${existing.title}" has existing registration/certificate records (${regCount} regs). It was safely cancelled/archived to preserve history.`,
+    });
+  }
+
+  db.prepare('DELETE FROM events WHERE id = ?').run(id);
+  res.json({ success: true, archived: false, message: `"${existing.title}" deleted permanently.` });
 });
 
 app.post(

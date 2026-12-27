@@ -51,7 +51,7 @@ export const CoordinatorPortal: React.FC = () => {
     try {
       const res = await api<{ verified: boolean; alreadyPresent: boolean; record: any }>(
         '/api/attendance/verify-qr',
-        { method: 'POST', body: JSON.stringify({ qr_token: clean }) }
+        { method: 'POST', body: JSON.stringify({ qr_token: clean, expected_event_id: selectedEventId || undefined }) }
       );
       setLastVerified(res.record);
       toast(

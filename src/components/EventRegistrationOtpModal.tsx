@@ -72,7 +72,7 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
           <div className="rounded-xl bg-amber-50 border border-amber-200 p-5 text-center space-y-2">
             <CheckCircle2 className="w-10 h-10 text-amber-600 mx-auto" />
             <h3 className="text-base font-extrabold text-amber-950">
-              Registration submitted successfully. Waiting for admin approval.
+              {submitted.message || 'Registration submitted successfully! Your registration is waiting for admin approval.'}
             </h3>
             <div className="pt-1">
               <StatusBadge status="pending" label="Pending Approval" />

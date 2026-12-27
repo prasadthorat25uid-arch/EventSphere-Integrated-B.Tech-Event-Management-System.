@@ -193,9 +193,14 @@ export const EventsCatalogPage: React.FC = () => {
           {events.map((ev) => {
             const isRegistered = Boolean(ev.my_registration);
             const isFull = (ev.registered_count || 0) >= ev.max_participants;
+            const isOpenForReg = ['published', 'registration_open'].includes(ev.status) && !isFull;
             return (
               <article key={ev.id} className="su-card overflow-hidden flex flex-col hover:shadow-md transition-shadow">
-                <div className="h-2" style={{ backgroundColor: ev.accent_color || '#1B365D' }} />
+                {ev.banner_url ? (
+                  <img src={ev.banner_url} alt={ev.title} className="h-32 w-full object-cover" />
+                ) : (
+                  <div className="h-2" style={{ backgroundColor: ev.accent_color || '#1B365D' }} />
+                )}
                 <div className="p-5 flex-1 flex flex-col">
                   <div className="flex items-start justify-between gap-2">
                     <span className="text-[11px] font-bold uppercase tracking-wider text-[#D97706]">
@@ -247,15 +252,18 @@ export const EventsCatalogPage: React.FC = () => {
                         <QrCode className="w-3.5 h-3.5" />
                         QR Pass
                       </button>
-                    ) : ev.status === 'published' ? (
+                    ) : isOpenForReg ? (
                       <button
                         onClick={() => handleRegister(ev)}
-                        disabled={isFull}
                         className="su-btn-primary flex-1 text-xs py-2"
                       >
-                        {isFull ? 'Full' : 'Register Now'}
+                        Register Now
                       </button>
-                    ) : null}
+                    ) : (
+                      <button disabled className="su-btn-secondary flex-1 text-xs py-2 opacity-60">
+                        {isFull ? 'Capacity Full' : ev.status.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())}
+                      </button>
+                    )}
                   </div>
                 </div>
               </article>

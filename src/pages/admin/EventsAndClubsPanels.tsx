@@ -37,12 +37,19 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
   const [coordEvent, setCoordEvent] = useState<EventItem | null>(null);
   const [coordUserId, setCoordUserId] = useState('');
   const [coordRole, setCoordRole] = useState('Event Coordinator');
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [search, setSearch] = useState('');
+  const [filterCategory, setFilterCategory] = useState('all');
+  const [filterStatus, setFilterStatus] = useState('all');
+  const [sortBy, setSortBy] = useState<'date_asc' | 'date_desc' | 'title' | 'popular'>('date_asc');
 
   const emptyForm = {
     title: '',
     category: categories[0] || 'Technical Events',
     description: '',
     venue: '',
+    department: 'College of Engineering',
     event_date: '2027-03-10',
     start_time: '10:00',
     end_time: '13:00',
@@ -52,6 +59,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     eligible_branches: branches.map((b) => b.code),
     eligible_semesters: [1, 2, 3, 4, 5, 6, 7, 8],
     accent_color: '#1B365D',
+    banner_url: '',
     certificate_signatory_name: 'Sachin Babulal Jadhav',
     certificate_signatory_title: 'Head of Department of Integrated Bachelor of Technology',
     status: 'published',
@@ -60,17 +68,20 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
 
   const openCreate = () => {
     setEditing(null);
+    setFormError('');
     setForm(emptyForm);
     setModalOpen(true);
   };
 
   const openEdit = (ev: EventItem) => {
     setEditing(ev);
+    setFormError('');
     setForm({
       title: ev.title,
       category: ev.category,
       description: ev.description,
       venue: ev.venue,
+      department: ev.department || 'College of Engineering',
       event_date: ev.event_date,
       start_time: ev.start_time,
       end_time: ev.end_time,
@@ -80,6 +91,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
       eligible_branches: ev.eligible_branches || [],
       eligible_semesters: ev.eligible_semesters || [],
       accent_color: ev.accent_color || '#1B365D',
+      banner_url: ev.banner_url || '',
       certificate_signatory_name: ev.certificate_signatory_name || 'Sachin Babulal Jadhav',
       certificate_signatory_title: ev.certificate_signatory_title || 'Head of Department of Integrated Bachelor of Technology',
       status: ev.status,
@@ -89,6 +101,21 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
 
   const saveEvent = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
+    setFormError('');
+    if (form.registration_deadline && form.event_date && form.registration_deadline > form.event_date) {
+      setFormError('Registration deadline cannot be after the event date.');
+      return;
+    }
+    if (form.end_time <= form.start_time) {
+      setFormError('End time must be after start time.');
+      return;
+    }
+    if (Number(form.max_participants) < 1) {
+      setFormError('Maximum participants must be at least 1.');
+      return;
+    }
+    setSaving(true);
     try {
       if (editing) {
         await api(`/api/admin/events/${editing.id}`, {
@@ -101,16 +128,20 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
           method: 'POST',
           body: JSON.stringify(form),
         });
-        toast('success', 'Department event published!');
+        toast('success', 'Department event created!');
       }
       setModalOpen(false);
       await onRefresh();
     } catch (err: any) {
-      toast('error', err.message || 'Could not save event.');
+      const msg = err.message || 'Could not save event.';
+      setFormError(msg);
+      toast('error', msg);
+    } finally {
+      setSaving(false);
     }
   };
 
-  const quickStatus = async (ev: EventItem, nextStatus: 'published' | 'draft' | 'completed') => {
+  const quickStatus = async (ev: EventItem, nextStatus: EventItem['status']) => {
     try {
       await api(`/api/admin/events/${ev.id}`, {
         method: 'PATCH',
@@ -124,10 +155,23 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
   };
 
   const deleteEvent = async (id: number) => {
-    if (!window.confirm('Delete this event and all associated records?')) return;
+    if (!window.confirm('Delete this event? If registrations or certificates exist, it will be safely cancelled/archived instead of deleting history.')) return;
     try {
-      await api(`/api/admin/events/${id}`, { method: 'DELETE' });
-      toast('success', 'Event deleted.');
+      const res = await api<{ message?: string; archived?: boolean }>(`/api/admin/events/${id}`, { method: 'DELETE' });
+      toast(res.archived ? 'info' : 'success', res.message || 'Event deleted.');
+      await onRefresh();
+    } catch (err: any) {
+      toast('error', err.message);
+    }
+  };
+
+  const uploadBanner = async (eventId: number, file: File) => {
+    const fd = new FormData();
+    fd.append('banner', file);
+    try {
+      const res = await api<{ banner_url: string }>(`/api/admin/events/${eventId}/banner`, { method: 'POST', body: fd });
+      setForm((prev: any) => ({ ...prev, banner_url: res.banner_url }));
+      toast('success', 'Event banner uploaded.');
       await onRefresh();
     } catch (err: any) {
       toast('error', err.message);
@@ -164,7 +208,7 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
       toast('success', 'Coordinator assigned.');
       setCoordUserId('');
       await onRefresh();
-      const updated = (await api<{ events: EventItem[] }>('/api/events')).events.find(
+      const updated = (await api<{ events: EventItem[] }>('/api/events?status=all')).events.find(
         (x) => x.id === coordEvent.id
       );
       if (updated) setCoordEvent(updated);
@@ -196,16 +240,67 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     });
   };
 
+  const filteredEvents = [...events]
+    .filter((ev) => {
+      if (filterCategory !== 'all' && ev.category !== filterCategory) return false;
+      if (filterStatus !== 'all' && ev.status !== filterStatus) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        return (
+          ev.title.toLowerCase().includes(q) ||
+          ev.venue.toLowerCase().includes(q) ||
+          ev.category.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortBy === 'date_desc') return b.event_date.localeCompare(a.event_date);
+      if (sortBy === 'title') return a.title.localeCompare(b.title);
+      if (sortBy === 'popular') return (b.registered_count || 0) - (a.registered_count || 0);
+      return a.event_date.localeCompare(b.event_date);
+    });
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-[#1B365D]">Department Events ({events.length})</h2>
-          <p className="text-xs text-slate-500">Publish events, assign coordinators, and upload event-specific certificate templates.</p>
+          <h2 className="text-lg font-bold text-[#1B365D]">Department Events ({filteredEvents.length} / {events.length})</h2>
+          <p className="text-xs text-slate-500">Create, edit, filter, manage all 7 statuses, assign coordinators, and safely archive events.</p>
         </div>
         <button onClick={openCreate} className="su-btn-primary text-xs">
-          <Plus className="w-4 h-4" /> Publish New Event
+          <Plus className="w-4 h-4" /> Create New Event
         </button>
+      </div>
+
+      {/* Search, Filter & Sort Toolbar */}
+      <div className="su-card p-3.5 grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search event name, venue, category…"
+          className="su-input text-xs"
+        />
+        <select value={filterCategory} onChange={(e) => setFilterCategory(e.target.value)} className="su-input text-xs">
+          <option value="all">All 12 Categories</option>
+          {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+        <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} className="su-input text-xs">
+          <option value="all">All 7 Statuses</option>
+          <option value="draft">Draft</option>
+          <option value="published">Published</option>
+          <option value="registration_open">Registration Open</option>
+          <option value="registration_closed">Registration Closed</option>
+          <option value="ongoing">Ongoing</option>
+          <option value="completed">Completed</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+        <select value={sortBy} onChange={(e) => setSortBy(e.target.value as any)} className="su-input text-xs">
+          <option value="date_asc">Sort: Date (Oldest → Newest)</option>
+          <option value="date_desc">Sort: Date (Newest First)</option>
+          <option value="title">Sort: Event Name (A–Z)</option>
+          <option value="popular">Sort: Most Registered</option>
+        </select>
       </div>
 
       <div className="su-card overflow-x-auto">
@@ -221,7 +316,9 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {events.map((ev) => (
+            {filteredEvents.length === 0 ? (
+              <tr><td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">No events match your current search or filter.</td></tr>
+            ) : filteredEvents.map((ev) => (
               <tr key={ev.id} className="hover:bg-slate-50/60">
                 <td className="px-4 py-3">
                   <p className="font-bold text-slate-900">{ev.title}</p>
@@ -248,15 +345,20 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
                 </td>
                 <td className="px-4 py-3"><StatusBadge status={ev.status} /></td>
                 <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">
-                  {ev.status === 'draft' && (
-                    <button onClick={() => quickStatus(ev, 'published')} className="rounded px-2 py-1 text-[10px] font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100">Publish</button>
-                  )}
-                  {ev.status === 'published' && (
-                    <>
-                      <button onClick={() => quickStatus(ev, 'draft')} className="rounded px-2 py-1 text-[10px] font-bold bg-slate-100 text-slate-700 hover:bg-slate-200">Unpublish</button>
-                      <button onClick={() => quickStatus(ev, 'completed')} className="rounded px-2 py-1 text-[10px] font-bold bg-blue-50 text-[#1B365D] hover:bg-blue-100">Complete</button>
-                    </>
-                  )}
+                  <select
+                    aria-label={`Change status for ${ev.title}`}
+                    value={ev.status}
+                    onChange={(e) => quickStatus(ev, e.target.value as EventItem['status'])}
+                    className="rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] font-bold text-[#1B365D] hover:bg-slate-50"
+                  >
+                    <option value="draft">Draft</option>
+                    <option value="published">Published</option>
+                    <option value="registration_open">Reg. Open</option>
+                    <option value="registration_closed">Reg. Closed</option>
+                    <option value="ongoing">Ongoing</option>
+                    <option value="completed">Completed</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
                   <label
                     className="inline-flex rounded-lg p-1.5 text-indigo-700 hover:bg-indigo-50 cursor-pointer"
                     title="Upload Certificate Template"
@@ -298,9 +400,16 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
         maxWidth="max-w-2xl"
       >
         <form onSubmit={saveEvent} className="grid sm:grid-cols-2 gap-4 text-sm">
+          {formError && (
+            <div className="sm:col-span-2 rounded-lg bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800">{formError}</div>
+          )}
           <div className="sm:col-span-2">
             <label className="block text-xs font-semibold text-slate-700 mb-1">Event Title *</label>
             <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="su-input" />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Department</label>
+            <input value={form.department || 'College of Engineering'} onChange={(e) => setForm({ ...form, department: e.target.value })} className="su-input" />
           </div>
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">Category *</label>
@@ -343,8 +452,11 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
             <div className="flex gap-2">
               <input type="number" min={1} value={form.max_participants} onChange={(e) => setForm({ ...form, max_participants: Number(e.target.value) })} className="su-input w-28" />
               <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })} className="su-input">
-                <option value="published">Published</option>
                 <option value="draft">Draft</option>
+                <option value="published">Published</option>
+                <option value="registration_open">Registration Open</option>
+                <option value="registration_closed">Registration Closed</option>
+                <option value="ongoing">Ongoing</option>
                 <option value="completed">Completed</option>
                 <option value="cancelled">Cancelled</option>
               </select>
@@ -369,9 +481,18 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
               ))}
             </div>
           </div>
+          {editing && (
+            <div className="sm:col-span-2 flex items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs">
+              <span>{form.banner_url ? 'Banner image attached' : 'No event banner uploaded yet'}</span>
+              <label className="su-btn-secondary text-xs py-1.5 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" /> Upload Banner
+                <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={(e) => e.target.files?.[0] && uploadBanner(editing.id, e.target.files[0])} />
+              </label>
+            </div>
+          )}
           <div className="sm:col-span-2 flex justify-end gap-2 pt-3 border-t border-slate-200">
             <button type="button" onClick={() => setModalOpen(false)} className="su-btn-secondary">Cancel</button>
-            <button type="submit" className="su-btn-primary">{editing ? 'Save Changes' : 'Publish Event'}</button>
+            <button type="submit" disabled={saving} className="su-btn-primary">{saving ? 'Saving…' : editing ? 'Save Changes' : 'Create Event'}</button>
           </div>
         </form>
       </Modal>

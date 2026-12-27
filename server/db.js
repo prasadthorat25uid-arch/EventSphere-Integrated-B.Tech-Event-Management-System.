@@ -312,10 +312,14 @@ export function initDatabase() {
     ['registration_start_date', 'ALTER TABLE events ADD COLUMN registration_start_date TEXT'],
     ['attendance_finalized_at', 'ALTER TABLE events ADD COLUMN attendance_finalized_at TEXT'],
     ['attendance_finalized_by', 'ALTER TABLE events ADD COLUMN attendance_finalized_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+    ['department', "ALTER TABLE events ADD COLUMN department TEXT NOT NULL DEFAULT 'College of Engineering'"],
+    ['banner_url', 'ALTER TABLE events ADD COLUMN banner_url TEXT'],
+    ['lifecycle_status', "ALTER TABLE events ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'published'"],
   ];
   for (const [col, sql] of eventMigrations) {
     if (!eventCols.has(col)) db.exec(sql);
   }
+  db.exec(`UPDATE events SET lifecycle_status = status WHERE lifecycle_status IS NULL OR lifecycle_status = ''`);
 
   // Safe idempotent migrations for coordinator permissions
   const ecCols = new Set(db.prepare('PRAGMA table_info(event_coordinators)').all().map((c) => c.name));

@@ -5,6 +5,10 @@ export const StatusBadge: React.FC<{ status: string; label?: string }> = ({ stat
   const s = (status || '').toLowerCase();
   const styles: Record<string, string> = {
     published: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    registration_open: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    registration_closed: 'bg-amber-50 text-amber-800 border-amber-200',
+    ongoing: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    pending_approval: 'bg-amber-50 text-amber-800 border-amber-200',
     approved: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     present: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     verified: 'bg-emerald-50 text-emerald-700 border-emerald-200',

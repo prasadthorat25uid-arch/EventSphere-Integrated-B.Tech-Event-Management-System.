@@ -109,6 +109,8 @@ export interface EventItem {
   category: string;
   description: string;
   venue: string;
+  department?: string;
+  banner_url?: string | null;
   event_date: string;
   start_time: string;
   end_time: string;
@@ -123,7 +125,7 @@ export interface EventItem {
   certificate_template_url: string | null;
   certificate_signatory_name: string;
   certificate_signatory_title: string;
-  status: 'draft' | 'published' | 'completed' | 'cancelled';
+  status: 'draft' | 'published' | 'registration_open' | 'registration_closed' | 'ongoing' | 'completed' | 'cancelled';
   registered_count?: number;
   attended_count?: number;
   my_registration?: Registration | null;
