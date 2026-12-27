@@ -38,6 +38,7 @@ import {
   buildCertificateFilename,
   saveGeneratedPdf,
 } from './certificatePdf.js';
+import { getSupabaseConfig, verifyViaSupabaseAuth } from './supabaseAuth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -236,8 +237,19 @@ app.get('/api/files/:subdir/:filename', (req, res) => {
 });
 
 // ========================
-// PUBLIC META & LANDING
+// HEALTH & PUBLIC META
 // ========================
+app.get('/api/health', (_req, res) => {
+  const sb = getSupabaseConfig();
+  res.json({
+    ok: true,
+    runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
+    node: process.version,
+    supabaseAuthConfigured: sb.configured,
+    supabaseServiceRoleConfigured: sb.hasServiceRole,
+  });
+});
+
 app.get('/api/meta', (_req, res) => {
   const branches = db
     .prepare('SELECT * FROM branches WHERE is_active = 1 ORDER BY is_core DESC, name ASC')
@@ -305,46 +317,95 @@ app.post('/api/auth/register', (_req, res) => {
   });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const { identifier, email, password } = req.body || {};
-  const loginKey = String(identifier || email || '').trim();
-  if (!loginKey || !password) {
-    return res.status(400).json({ error: 'University Email or PRN and password are required.' });
-  }
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { identifier, email, password } = req.body || {};
+    const loginKey = String(identifier || email || '').trim();
+    if (!loginKey || !password) {
+      return res.status(400).json({ error: 'University Email or PRN and password are required.' });
+    }
 
-  const user = db
-    .prepare(
-      `SELECT u.*, b.code as branch_code, b.name as branch_name
-       FROM users u
-       LEFT JOIN branches b ON b.id = u.branch_id
-       WHERE LOWER(u.email) = LOWER(?) OR UPPER(u.prn) = UPPER(?)`
-    )
-    .get(loginKey, loginKey);
+    const user = db
+      .prepare(
+        `SELECT u.*, b.code as branch_code, b.name as branch_name
+         FROM users u
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE LOWER(u.email) = LOWER(?) OR UPPER(u.prn) = UPPER(?)`
+      )
+      .get(loginKey, loginKey);
 
-  if (user && user.role === 'student') {
-    return res.status(403).json({
-      error: 'Permanent student login has been disabled. Please open the Events page to Register Now or use My Event Pass with Email OTP verification.',
-      code: 'STUDENT_LOGIN_DISABLED',
+    if (user && user.role === 'student') {
+      return res.status(403).json({
+        error: 'Permanent student login has been disabled. Please open the Events page to Register Now or use My Event Pass with Email OTP verification.',
+        code: 'STUDENT_LOGIN_DISABLED',
+      });
+    }
+
+    let authenticated = false;
+    let authProvider = 'local_scrypt';
+    const lookupEmail = user?.email || (loginKey.includes('@') ? loginKey.toLowerCase() : '');
+
+    // Attempt server-side Supabase Auth verification when configured
+    const sbConfig = getSupabaseConfig();
+    if (sbConfig.configured && lookupEmail) {
+      const sbRes = await verifyViaSupabaseAuth(lookupEmail, password);
+      if (sbRes.ok) {
+        authenticated = true;
+        authProvider = 'supabase_auth';
+        // Reject non-staff Supabase users from accessing permanent staff login
+        if (!user && !['admin', 'coordinator'].includes(sbRes.appRole || '')) {
+          return res.status(403).json({
+            error: 'Permanent login is restricted to HOD, Admins, and Event Coordinators. Students must use Event-Wise Email OTP.',
+            code: 'STUDENT_LOGIN_DISABLED',
+          });
+        }
+      } else if (sbRes.reason === 'network_error') {
+        console.warn('Supabase Auth fallback notice:', sbRes.message);
+      }
+    }
+
+    // Fallback to scrypt-verified department staff account if Supabase Auth did not authenticate
+    if (!authenticated && user && verifyPassword(password, user.password_hash)) {
+      authenticated = true;
+      authProvider = 'local_scrypt';
+    }
+
+    if (!authenticated || !user) {
+      return res.status(401).json({
+        error: 'Invalid staff credentials. Please check your official email and password.',
+        code: 'INVALID_CREDENTIALS',
+      });
+    }
+    if (!user.is_active || user.activation_status === 'deactivated') {
+      return res.status(403).json({
+        error: 'This staff account has been deactivated. Contact hodibtech@sanjivani.edu.in.',
+        code: 'ACCOUNT_DEACTIVATED',
+      });
+    }
+
+    db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
+    const freshUser = getUserById(user.id);
+    const token = signToken({ sub: freshUser.id, role: freshUser.role, tv: freshUser.token_version || 1 });
+    const coordCount = db
+      .prepare('SELECT COUNT(*) as c FROM event_coordinators WHERE user_id = ?')
+      .get(freshUser.id).c;
+    const isSuperAdmin =
+      freshUser.role === 'admin' &&
+      String(freshUser.email || '').toLowerCase() === AUTHORIZED_HOD_EMAIL;
+
+    res.json({
+      token,
+      auth_provider: authProvider,
+      user: {
+        ...formatUser(freshUser),
+        super_admin: isSuperAdmin,
+        coordinated_events_count: coordCount,
+      },
     });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Authentication service encountered an error. Please try again.' });
   }
-
-  if (!user || !verifyPassword(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid staff credentials. Please check your email and password.' });
-  }
-  if (!user.is_active || user.activation_status === 'deactivated') {
-    return res.status(403).json({ error: 'This account has been deactivated by the HOD. Please contact hodibtech@sanjivani.edu.in.' });
-  }
-
-  db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
-  const freshUser = getUserById(user.id);
-  const token = signToken({ sub: freshUser.id, role: freshUser.role, tv: freshUser.token_version || 1 });
-  const coordCount = db
-    .prepare('SELECT COUNT(*) as c FROM event_coordinators WHERE user_id = ?')
-    .get(freshUser.id).c;
-  res.json({
-    token,
-    user: { ...formatUser(freshUser), coordinated_events_count: coordCount },
-  });
 });
 
 // ========================
@@ -3042,6 +3103,10 @@ app.use((err, _req, res, _next) => {
 });
 
 const PORT = Number(process.env.PORT) || 4000;
-app.listen(PORT, () => {
-  console.log(`EventSphere – Sanjivani University API running on http://localhost:${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`EventSphere – Sanjivani University API running on http://localhost:${PORT}`);
+  });
+}
+
+export default app;

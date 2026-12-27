@@ -33,11 +33,21 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch {
+    throw new ApiError('Unable to reach the EventSphere authentication server. Please check your internet connection and try again.', 0);
+  }
   const contentType = res.headers.get('content-type') || '';
 
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    let msg =
+      res.status === 404
+        ? 'API endpoint not found (404). Please verify the backend deployment.'
+        : res.status >= 500
+          ? 'Server error while processing your request. Please try again shortly.'
+          : `Request failed (${res.status})`;
     if (contentType.includes('application/json')) {
       const data = await res.json().catch(() => null);
       if (data?.error) msg = data.error;

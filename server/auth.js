@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.VERCEL ? path.join('/tmp', 'eventsphere-data') : path.join(__dirname, 'data');
 const SECRET_FILE = path.join(DATA_DIR, '.jwt_secret');
 
 function getSecret() {
@@ -16,7 +16,11 @@ function getSecret() {
     return fs.readFileSync(SECRET_FILE, 'utf8').trim();
   }
   const secret = crypto.randomBytes(48).toString('hex');
-  fs.writeFileSync(SECRET_FILE, secret, { mode: 0o600 });
+  try {
+    fs.writeFileSync(SECRET_FILE, secret, { mode: 0o600 });
+  } catch {
+    // fallback to in-memory secret if filesystem unavailable
+  }
   return secret;
 }
 

@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 import multer from 'multer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const UPLOADS_DIR = path.join(__dirname, 'uploads');
+export const UPLOADS_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'eventsphere-uploads')
+  : path.join(__dirname, 'uploads');
 
 const SUBDIRS = ['profiles', 'photos', 'certificates', 'templates', 'studio_assets', 'generated_pdfs'];
 for (const sub of SUBDIRS) {
