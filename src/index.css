@@ -1,0 +1,142 @@
+@import "tailwindcss";
+
+@theme {
+  --color-su-navy: #1B365D;
+  --color-su-navy-dark: #102442;
+  --color-su-navy-light: #2B4C7E;
+  --color-su-gold: #D97706;
+  --color-su-flame: #EA580C;
+  --color-su-cream: #F8FAFC;
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-serif: "Playfair Display", Georgia, serif;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #F4F6F9;
+    color: #0F172A;
+  }
+
+  button,
+  a,
+  select {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.su-card {
+  background: #ffffff;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.75rem;
+  box-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.04);
+}
+
+.su-input {
+  width: 100%;
+  border-radius: 0.5rem;
+  border: 1px solid #CBD5E1;
+  background-color: #ffffff;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.875rem;
+  color: #0F172A;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.su-input:focus {
+  outline: none;
+  border-color: #1B365D;
+  box-shadow: 0 0 0 3px rgba(27, 54, 93, 0.12);
+}
+
+.su-input:disabled,
+.su-input[readonly] {
+  background-color: #F1F5F9;
+  color: #475569;
+  cursor: default;
+}
+
+.su-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 0.5rem;
+  background-color: #1B365D;
+  padding: 0.625rem 1.125rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: #ffffff;
+  transition: background-color 0.15s ease, transform 0.1s ease;
+}
+
+.su-btn-primary:hover:not(:disabled) {
+  background-color: #102442;
+}
+
+.su-btn-primary:disabled {
+  opacity: 0.6;
+}
+
+.su-btn-accent {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 0.5rem;
+  background-color: #D97706;
+  padding: 0.625rem 1.125rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: #ffffff;
+  transition: background-color 0.15s ease;
+}
+
+.su-btn-accent:hover:not(:disabled) {
+  background-color: #B45309;
+}
+
+.su-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 0.5rem;
+  border: 1px solid #CBD5E1;
+  background-color: #ffffff;
+  padding: 0.5625rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: #1E293B;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.su-btn-secondary:hover:not(:disabled) {
+  background-color: #F8FAFC;
+  border-color: #94A3B8;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .printable-area,
+  .printable-area * {
+    visibility: visible;
+  }
+  .printable-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

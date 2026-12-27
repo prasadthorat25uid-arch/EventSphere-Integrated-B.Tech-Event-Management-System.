@@ -1,0 +1,60 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import multer from 'multer';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const UPLOADS_DIR = path.join(__dirname, 'uploads');
+
+const SUBDIRS = ['profiles', 'photos', 'certificates', 'templates'];
+for (const sub of SUBDIRS) {
+  fs.mkdirSync(path.join(UPLOADS_DIR, sub), { recursive: true });
+}
+
+const IMAGE_MIME_MAP = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
+const CERT_MIME_MAP = {
+  ...IMAGE_MIME_MAP,
+  'application/pdf': '.pdf',
+};
+
+function makeUploader(subdir, allowedMap, maxBytes) {
+  const storage = multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, path.join(UPLOADS_DIR, subdir)),
+    filename: (_req, file, cb) => {
+      const ext = allowedMap[file.mimetype] || '.bin';
+      cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`);
+    },
+  });
+
+  return multer({
+    storage,
+    limits: { fileSize: maxBytes },
+    fileFilter: (_req, file, cb) => {
+      if (!allowedMap[file.mimetype]) {
+        const allowed = Object.values(allowedMap).join(', ');
+        return cb(new Error(`Unsupported file type. Allowed: ${allowed}`));
+      }
+      cb(null, true);
+    },
+  });
+}
+
+export const uploadProfilePhoto = makeUploader('profiles', IMAGE_MIME_MAP, 3 * 1024 * 1024);
+export const uploadParticipationPhoto = makeUploader('photos', IMAGE_MIME_MAP, 5 * 1024 * 1024);
+export const uploadCertificateFile = makeUploader('certificates', CERT_MIME_MAP, 8 * 1024 * 1024);
+export const uploadTemplateFile = makeUploader('templates', CERT_MIME_MAP, 8 * 1024 * 1024);
+
+export function safeUploadPath(subdir, filename) {
+  if (!SUBDIRS.includes(subdir)) return null;
+  if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
+  const full = path.resolve(UPLOADS_DIR, subdir, filename);
+  const base = path.resolve(UPLOADS_DIR, subdir);
+  if (!full.startsWith(base + path.sep)) return null;
+  return full;
+}
