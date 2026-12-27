@@ -42,10 +42,10 @@ export const SibsaLogo: React.FC<{ className?: string }> = ({ className = 'h-10 
  */
 export const AuthIdentityHeader: React.FC = () => (
   <div className="text-center space-y-4">
-    <div className="inline-flex items-center justify-center gap-4 rounded-xl bg-white px-5 py-3 shadow-sm border border-slate-200/80">
-      <UniversityLogo className="h-12 sm:h-14" />
-      <div className="h-10 w-px bg-slate-200" />
-      <SibsaLogo className="h-12 w-12 sm:h-14 sm:w-14" />
+    <div className="inline-flex items-center justify-center gap-5 rounded-2xl bg-white px-6 py-4 shadow-md border border-slate-200/80">
+      <UniversityLogo className="h-14 sm:h-18" />
+      <div className="h-14 w-px bg-slate-200" />
+      <SibsaLogo className="h-16 w-16 sm:h-20 sm:w-20" />
     </div>
     <div className="space-y-1">
       <p className="text-sm sm:text-base font-extrabold tracking-[0.08em] text-[#1B365D]">

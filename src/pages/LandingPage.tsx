@@ -25,7 +25,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api';
 import type { EventItem } from '../types';
-import { INSTITUTION, SibsaLogo } from '../components/UniversityBrand';
+import { INSTITUTION, UniversityLogo, SibsaLogo } from '../components/UniversityBrand';
 import { StatusBadge } from '../components/Ui';
 
 const CATEGORY_ICONS: Record<string, React.ReactNode> = {
@@ -69,6 +69,13 @@ export const LandingPage: React.FC = () => {
         <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-20">
           <div className="grid lg:grid-cols-12 gap-10 items-center">
             <div className="lg:col-span-7 space-y-6">
+              {/* Prominent Official University + SIBSA Community Logos */}
+              <div className="inline-flex flex-wrap items-center gap-4 sm:gap-5 rounded-2xl bg-white px-5 sm:px-6 py-3.5 shadow-lg">
+                <UniversityLogo className="h-12 sm:h-16" />
+                <div className="hidden sm:block h-12 w-px bg-slate-200" />
+                <SibsaLogo className="h-14 w-14 sm:h-16 sm:w-16" />
+              </div>
+
               <div className="inline-flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2 rounded-xl bg-white/10 border border-white/20 px-4 py-2 text-xs font-semibold tracking-wider">
                 <span className="text-amber-300">{INSTITUTION.university}</span>
                 <span className="hidden sm:inline text-white/40">•</span>
@@ -289,7 +296,7 @@ export const LandingPage: React.FC = () => {
 
           {/* Featured Official Department-Level Committee: SIBSA */}
           <div className="su-card mb-6 p-6 border-l-4 border-l-[#1B365D] flex flex-col sm:flex-row items-center gap-5 bg-gradient-to-r from-white to-slate-50">
-            <SibsaLogo className="h-24 w-24 shrink-0 shadow-sm border border-slate-200 bg-white p-1" />
+            <SibsaLogo className="h-28 w-28 sm:h-32 sm:w-32 shrink-0 shadow-md border border-slate-200 bg-white p-1" />
             <div className="text-center sm:text-left space-y-1.5 flex-1">
               <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
                 <span className="rounded-md bg-[#1B365D] px-2.5 py-0.5 text-[11px] font-bold text-white">

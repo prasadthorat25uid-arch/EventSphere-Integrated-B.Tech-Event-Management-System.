@@ -7,10 +7,10 @@ export const Footer: React.FC = () => (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
         <div className="flex flex-col sm:flex-row sm:items-center gap-3.5">
-          <div className="flex items-center gap-3">
-            <UniversityLogo className="h-10" />
-            <div className="h-9 w-px bg-slate-200" />
-            <SibsaLogo className="h-11 w-11" />
+          <div className="flex items-center gap-4">
+            <UniversityLogo className="h-12 sm:h-14" />
+            <div className="h-12 w-px bg-slate-200" />
+            <SibsaLogo className="h-14 w-14 sm:h-16 sm:w-16" />
           </div>
           <div className="sm:border-l sm:border-slate-200 sm:pl-4">
             <p className="text-xs font-bold tracking-wider text-[#1B365D]">
