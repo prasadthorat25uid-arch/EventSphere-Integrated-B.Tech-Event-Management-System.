@@ -93,25 +93,23 @@ export const LandingPage: React.FC = () => {
 
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <Link
-                  to={portalLink}
+                  to="/events"
                   className="su-btn-accent px-6 py-3 text-sm shadow-lg shadow-amber-900/20"
                 >
-                  {user ? 'Go to My Portal' : 'Access EventSphere Portal'}
+                  Browse & Register (Email OTP)
                   <ArrowRight className="w-4 h-4" />
                 </Link>
-                {!user && (
-                  <Link
-                    to="/register"
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-white text-[#1B365D] hover:bg-slate-100 px-6 py-3 text-sm font-bold transition-colors"
-                  >
-                    Integrated B.Tech Registration
-                  </Link>
-                )}
                 <Link
-                  to="/events"
+                  to="/my-pass"
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-white text-[#1B365D] hover:bg-slate-100 px-6 py-3 text-sm font-bold transition-colors"
+                >
+                  My Event Pass (OTP)
+                </Link>
+                <Link
+                  to={portalLink}
                   className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/30 bg-white/5 hover:bg-white/15 px-5 py-3 text-sm font-semibold text-white transition-colors"
                 >
-                  Explore Events
+                  {user ? 'Go to Staff Portal' : 'Staff Login'}
                 </Link>
               </div>
             </div>

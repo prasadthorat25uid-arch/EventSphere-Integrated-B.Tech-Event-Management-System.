@@ -12,6 +12,7 @@ import { CoordinatorPortal } from './pages/CoordinatorPortal';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { ResetPasswordPage } from './pages/ResetPasswordPage';
 import { ForceChangePasswordPage } from './pages/ForceChangePasswordPage';
+import { MyEventPassPage } from './pages/MyEventPassPage';
 
 const RequireAuth: React.FC<{ children: React.ReactNode; roles?: string[]; allowMustChange?: boolean }> = ({
   children,
@@ -43,7 +44,9 @@ export const App: React.FC = () => (
         <Routes>
           <Route path="/" element={<LandingPage />} />
           <Route path="/login" element={<LoginPage />} />
-          <Route path="/register" element={<RegisterPage />} />
+          <Route path="/register" element={<Navigate to="/events" replace />} />
+          <Route path="/student" element={<Navigate to="/my-pass" replace />} />
+          <Route path="/my-pass" element={<MyEventPassPage />} />
           <Route path="/events" element={<EventsCatalogPage />} />
           <Route path="/verify-certificate" element={<VerifyCertificatePage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
@@ -56,17 +59,9 @@ export const App: React.FC = () => (
             }
           />
           <Route
-            path="/student"
-            element={
-              <RequireAuth>
-                <StudentDashboard />
-              </RequireAuth>
-            }
-          />
-          <Route
             path="/coordinator"
             element={
-              <RequireAuth>
+              <RequireAuth roles={['coordinator', 'admin']}>
                 <CoordinatorPortal />
               </RequireAuth>
             }

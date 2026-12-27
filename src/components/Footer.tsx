@@ -23,9 +23,9 @@ export const Footer: React.FC = () => (
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-medium text-slate-600">
           <Link to="/" className="hover:text-[#1B365D] transition-colors">Home</Link>
           <Link to="/events" className="hover:text-[#1B365D] transition-colors">Events</Link>
+          <Link to="/my-pass" className="hover:text-[#1B365D] transition-colors">My Event Pass</Link>
           <Link to="/verify-certificate" className="hover:text-[#1B365D] transition-colors">Verify Certificate</Link>
-          <Link to="/login" className="hover:text-[#1B365D] transition-colors">Portal Login</Link>
-          <Link to="/register" className="hover:text-[#1B365D] transition-colors">Student Registration</Link>
+          <Link to="/login" className="hover:text-[#1B365D] transition-colors">Staff Login</Link>
         </div>
       </div>
       <div className="mt-6 pt-5 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">

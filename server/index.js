@@ -8,6 +8,7 @@ import {
   EVENT_CATEGORIES,
   generateQrToken,
   generateCertCode,
+  generateEventRegCode,
 } from './db.js';
 import {
   hashPassword,
@@ -296,91 +297,12 @@ app.get('/api/certificates/verify/:code', (req, res) => {
 });
 
 // ========================
-// AUTH ROUTES
+// AUTH ROUTES (PERMANENT ACCOUNTS: HOD, ADMINS & COORDINATORS ONLY)
 // ========================
-app.post('/api/auth/register', (req, res) => {
-  try {
-    const {
-      full_name,
-      prn,
-      email,
-      mobile,
-      department = 'College of Engineering',
-      programme = 'Integrated B.Tech',
-      branch_id,
-      academic_year,
-      semester,
-      password,
-      confirm_password,
-    } = req.body || {};
-
-    if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
-    if (!prn?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
-    if (!email?.trim()) return res.status(400).json({ error: 'Sanjivani University Email is required.' });
-    if (!mobile?.trim() || !/^\d{10}$/.test(String(mobile).trim())) {
-      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
-    }
-    if (!branch_id) return res.status(400).json({ error: 'Branch selection is required.' });
-    if (!academic_year?.trim()) return res.status(400).json({ error: 'Academic Year is required.' });
-    const semNum = Number(semester);
-    if (!semNum || semNum < 1 || semNum > 10) {
-      return res.status(400).json({ error: 'Current Semester must be between 1 and 10.' });
-    }
-    if (!password || String(password).length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-    }
-    if (password !== confirm_password) {
-      return res.status(400).json({ error: 'Password and Confirm Password do not match.' });
-    }
-
-    const cleanEmail = String(email).trim().toLowerCase();
-    const cleanPrn = String(prn).trim().toUpperCase();
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({ error: 'Please provide a valid email address.' });
-    }
-    const branch = db.prepare('SELECT id FROM branches WHERE id = ? AND is_active = 1').get(Number(branch_id));
-    if (!branch) return res.status(400).json({ error: 'Selected branch is not available.' });
-
-    const existingPrn = db.prepare('SELECT id FROM users WHERE UPPER(prn) = ?').get(cleanPrn);
-    if (existingPrn) {
-      return res.status(409).json({ error: `PRN Number "${cleanPrn}" is already registered.` });
-    }
-    const existingEmail = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(cleanEmail);
-    if (existingEmail) {
-      return res.status(409).json({ error: `Email "${cleanEmail}" is already registered.` });
-    }
-
-    const result = db
-      .prepare(
-        `INSERT INTO users (full_name, prn, email, mobile, department, programme, branch_id, academic_year, semester, role, designation, password_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'student', 'Integrated B.Tech Student', ?)`
-      )
-      .run(
-        full_name.trim(),
-        cleanPrn,
-        cleanEmail,
-        String(mobile).trim(),
-        department.trim() || 'College of Engineering',
-        programme.trim() || 'Integrated B.Tech',
-        Number(branch_id),
-        academic_year.trim(),
-        semNum,
-        hashPassword(password)
-      );
-
-    const user = getUserById(Number(result.lastInsertRowid));
-    db.prepare("UPDATE users SET last_login_at = datetime('now'), last_password_change_at = datetime('now'), mobile_verified = 1, activation_status = 'active' WHERE id = ?").run(user.id);
-    const fresh = getUserById(user.id);
-    const token = signToken({ sub: fresh.id, role: fresh.role, tv: fresh.token_version || 1 });
-    res.status(201).json({ token, user: formatUser(fresh) });
-  } catch (err) {
-    if (String(err.message).includes('UNIQUE')) {
-      return res.status(409).json({ error: 'PRN Number or Email is already registered.' });
-    }
-    console.error('Register error:', err);
-    res.status(500).json({ error: 'Registration failed. Please try again.' });
-  }
+app.post('/api/auth/register', (_req, res) => {
+  return res.status(410).json({
+    error: 'Permanent student accounts have been removed. Students register directly on each event page using Email OTP verification.',
+  });
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -399,8 +321,15 @@ app.post('/api/auth/login', (req, res) => {
     )
     .get(loginKey, loginKey);
 
+  if (user && user.role === 'student') {
+    return res.status(403).json({
+      error: 'Permanent student login has been disabled. Please open the Events page to Register Now or use My Event Pass with Email OTP verification.',
+      code: 'STUDENT_LOGIN_DISABLED',
+    });
+  }
+
   if (!user || !verifyPassword(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid credentials. Please check your email/PRN and password.' });
+    return res.status(401).json({ error: 'Invalid staff credentials. Please check your email and password.' });
   }
   if (!user.is_active || user.activation_status === 'deactivated') {
     return res.status(403).json({ error: 'This account has been deactivated by the HOD. Please contact hodibtech@sanjivani.edu.in.' });
@@ -912,6 +841,385 @@ app.post('/api/student/certificates/request', requireAuth, (req, res) => {
 });
 
 // ========================
+// SECTION 14: EVENT-WISE STUDENT REGISTRATION WITH EMAIL OTP
+// (NO PERMANENT STUDENT ACCOUNTS / PASSWORDS)
+// ========================
+const OTP_EXPIRY_MINUTES = 5;
+const OTP_COOLDOWN_SECONDS = 60;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_REQUESTS_15M = 6;
+const STUDENT_SESSION_HOURS = 4;
+
+function extractStudentSessionToken(req) {
+  const h = String(req.headers['x-student-session-token'] || '').trim();
+  if (h) return h;
+  return extractToken(req);
+}
+
+function requireStudentEventSession(req, res, next) {
+  const rawToken = extractStudentSessionToken(req);
+  if (!rawToken) {
+    return res.status(401).json({ error: 'Temporary event session required. Please verify your email via OTP.' });
+  }
+  const tokenHash = sha256Hex(rawToken);
+  const sess = db
+    .prepare(
+      `SELECT s.*, r.event_id, r.registration_code, r.full_name, r.prn_number, r.email,
+              r.contact_number, r.department, r.branch, r.academic_year, r.qr_token,
+              r.registration_status, r.attendance_status, r.attendance_verified_at, r.created_at as registered_at
+       FROM student_event_sessions s
+       JOIN event_registrations r ON r.id = s.event_registration_id
+       WHERE s.session_token_hash = ?`
+    )
+    .get(tokenHash);
+
+  if (!sess) return res.status(401).json({ error: 'Session not found. Please verify again with Email OTP.' });
+  if (sess.revoked_at) return res.status(401).json({ error: 'You have logged out of this event pass. Verify with Email OTP to reopen it.' });
+  if (new Date(sess.expires_at).getTime() < Date.now()) {
+    return res.status(401).json({ error: 'Your temporary event pass session expired. Verify with Email OTP to reopen it.' });
+  }
+  req.studentSession = sess;
+  next();
+}
+
+function checkOtpRateAndCooldown(eventId, email) {
+  const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const recentCount = db
+    .prepare(
+      `SELECT COUNT(*) as c FROM student_otp_verifications WHERE event_id = ? AND LOWER(email) = LOWER(?) AND created_at >= ?`
+    )
+    .get(eventId, email, since.replace('T', ' ').slice(0, 19)).c;
+
+  if (recentCount >= OTP_MAX_REQUESTS_15M) {
+    return { blocked: true, status: 429, error: 'Too many OTP requests for this event and email. Please wait 15 minutes before trying again.' };
+  }
+
+  const latest = db
+    .prepare(
+      `SELECT last_sent_at FROM student_otp_verifications
+       WHERE event_id = ? AND LOWER(email) = LOWER(?) AND verified_at IS NULL
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(eventId, email);
+
+  if (latest?.last_sent_at) {
+    const elapsedSec = (Date.now() - new Date(latest.last_sent_at).getTime()) / 1000;
+    if (Number.isFinite(elapsedSec) && elapsedSec < OTP_COOLDOWN_SECONDS) {
+      const wait = Math.ceil(OTP_COOLDOWN_SECONDS - elapsedSec);
+      return { blocked: true, status: 429, error: `Please wait ${wait} second(s) before requesting another OTP.`, retry_after: wait };
+    }
+  }
+  return { blocked: false };
+}
+
+function issueEventPassSession(eventRegId) {
+  const rawToken = generateResetToken();
+  const expiresAt = new Date(Date.now() + STUDENT_SESSION_HOURS * 60 * 60 * 1000).toISOString();
+  db.prepare(
+    `INSERT INTO student_event_sessions (event_registration_id, session_token_hash, expires_at)
+     VALUES (?, ?, ?)`
+  ).run(eventRegId, sha256Hex(rawToken), expiresAt);
+  return { session_token: rawToken, expires_at: expiresAt };
+}
+
+app.post('/api/event-auth/request-otp', (req, res) => {
+  const {
+    event_id,
+    full_name,
+    prn_number,
+    email,
+    contact_number,
+    department = 'College of Engineering',
+    branch,
+    academic_year = '2026-27',
+  } = req.body || {};
+
+  const eventId = Number(event_id);
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+  if (!event || event.status !== 'published') {
+    return res.status(404).json({ error: 'Selected event is not currently open for registration.' });
+  }
+  if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
+  if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
+  if (!email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+    return res.status(400).json({ error: 'A valid Email Address is required.' });
+  }
+  if (!contact_number?.trim() || !/^\d{10}$/.test(String(contact_number).trim())) {
+    return res.status(400).json({ error: 'Please enter a valid 10-digit Contact Number.' });
+  }
+  if (!branch?.trim()) return res.status(400).json({ error: 'Branch selection is required.' });
+
+  const cleanPrn = String(prn_number).trim().toUpperCase();
+  const cleanEmail = String(email).trim().toLowerCase();
+
+  // Check if PRN is already registered for THIS specific event
+  const existing = db
+    .prepare('SELECT id, email, registration_code FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ?')
+    .get(eventId, cleanPrn);
+  if (existing) {
+    return res.status(409).json({
+      error: `PRN ${cleanPrn} is already registered for "${event.title}" (ID: ${existing.registration_code}). Use "My Event Pass" to retrieve your pass with Email OTP.`,
+      code: 'ALREADY_REGISTERED',
+      registration_code: existing.registration_code,
+    });
+  }
+
+  const limit = checkOtpRateAndCooldown(eventId, cleanEmail);
+  if (limit.blocked) return res.status(limit.status).json({ error: limit.error, retry_after: limit.retry_after });
+
+  const otp = generateOtpCode();
+  const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000).toISOString();
+  const payload = {
+    full_name: full_name.trim(),
+    prn_number: cleanPrn,
+    email: cleanEmail,
+    contact_number: String(contact_number).trim(),
+    department: String(department || 'College of Engineering').trim(),
+    branch: String(branch).trim(),
+    academic_year: String(academic_year || '2026-27').trim(),
+  };
+
+  const ins = db
+    .prepare(
+      `INSERT INTO student_otp_verifications (event_id, prn_number, email, purpose, payload_json, otp_hash, expires_at, last_sent_at)
+       VALUES (?, ?, ?, 'register', ?, ?, ?, ?)`
+    )
+    .run(eventId, cleanPrn, cleanEmail, JSON.stringify(payload), sha256Hex(otp), expiresAt, new Date().toISOString());
+
+  res.status(201).json({
+    otp_request_id: Number(ins.lastInsertRowid),
+    event_id: eventId,
+    event_title: event.title,
+    email: cleanEmail,
+    expires_at: expiresAt,
+    expires_in_seconds: OTP_EXPIRY_MINUTES * 60,
+    cooldown_seconds: OTP_COOLDOWN_SECONDS,
+    simulated_email_otp_preview: otp,
+    message: `A 6-digit verification OTP has been sent to ${cleanEmail}. It expires in 5 minutes.`,
+  });
+});
+
+app.post('/api/event-auth/retrieve/request-otp', (req, res) => {
+  const { event_id, prn_number, email } = req.body || {};
+  const eventId = Number(event_id);
+  const cleanPrn = String(prn_number || '').trim().toUpperCase();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+
+  if (!eventId || !cleanPrn || !cleanEmail) {
+    return res.status(400).json({ error: 'Event, registered Email Address, and PRN Number are required.' });
+  }
+  const event = db.prepare('SELECT id, title FROM events WHERE id = ?').get(eventId);
+  if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+  const reg = db
+    .prepare('SELECT * FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ? AND LOWER(email) = ?')
+    .get(eventId, cleanPrn, cleanEmail);
+  if (!reg) {
+    return res.status(404).json({
+      error: `No registration found for "${event.title}" matching PRN ${cleanPrn} and ${cleanEmail}.`,
+    });
+  }
+
+  const limit = checkOtpRateAndCooldown(eventId, cleanEmail);
+  if (limit.blocked) return res.status(limit.status).json({ error: limit.error, retry_after: limit.retry_after });
+
+  const otp = generateOtpCode();
+  const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000).toISOString();
+  const ins = db
+    .prepare(
+      `INSERT INTO student_otp_verifications (event_id, prn_number, email, purpose, payload_json, otp_hash, expires_at, last_sent_at)
+       VALUES (?, ?, ?, 'retrieve_pass', '{}', ?, ?, ?)`
+    )
+    .run(eventId, cleanPrn, cleanEmail, sha256Hex(otp), expiresAt, new Date().toISOString());
+
+  res.status(201).json({
+    otp_request_id: Number(ins.lastInsertRowid),
+    event_id: eventId,
+    event_title: event.title,
+    email: cleanEmail,
+    expires_at: expiresAt,
+    expires_in_seconds: OTP_EXPIRY_MINUTES * 60,
+    cooldown_seconds: OTP_COOLDOWN_SECONDS,
+    simulated_email_otp_preview: otp,
+    message: `A fresh 6-digit OTP has been sent to ${cleanEmail} to reopen your event pass.`,
+  });
+});
+
+app.post('/api/event-auth/resend-otp', (req, res) => {
+  const otpReqId = Number(req.body?.otp_request_id);
+  const existing = db.prepare('SELECT * FROM student_otp_verifications WHERE id = ?').get(otpReqId);
+  if (!existing || existing.verified_at) {
+    return res.status(400).json({ error: 'OTP session is no longer active. Please submit the form again.' });
+  }
+  const limit = checkOtpRateAndCooldown(existing.event_id, existing.email);
+  if (limit.blocked) return res.status(limit.status).json({ error: limit.error, retry_after: limit.retry_after });
+
+  const otp = generateOtpCode();
+  const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000).toISOString();
+  db.prepare(
+    `UPDATE student_otp_verifications SET otp_hash = ?, expires_at = ?, attempt_count = 0, last_sent_at = ? WHERE id = ?`
+  ).run(sha256Hex(otp), expiresAt, new Date().toISOString(), existing.id);
+
+  res.json({
+    otp_request_id: existing.id,
+    expires_at: expiresAt,
+    expires_in_seconds: OTP_EXPIRY_MINUTES * 60,
+    cooldown_seconds: OTP_COOLDOWN_SECONDS,
+    simulated_email_otp_preview: otp,
+    message: `A new OTP has been dispatched to ${existing.email}.`,
+  });
+});
+
+app.post('/api/event-auth/verify-otp', (req, res) => {
+  const otpReqId = Number(req.body?.otp_request_id);
+  const otp = String(req.body?.otp || '').trim();
+  if (!otpReqId || !otp) return res.status(400).json({ error: 'OTP code is required.' });
+
+  const row = db.prepare('SELECT * FROM student_otp_verifications WHERE id = ?').get(otpReqId);
+  if (!row) return res.status(404).json({ error: 'OTP verification request not found.' });
+  if (row.verified_at) return res.status(410).json({ error: 'This OTP has already been verified and invalidated.' });
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    return res.status(410).json({ error: 'OTP has expired (5-minute limit). Please click Resend OTP to receive a fresh code.' });
+  }
+  if (row.attempt_count >= OTP_MAX_ATTEMPTS) {
+    return res.status(429).json({ error: 'Maximum incorrect attempts reached (5). Please request a new OTP.' });
+  }
+  if (sha256Hex(otp) !== row.otp_hash) {
+    const nextAttempts = row.attempt_count + 1;
+    db.prepare('UPDATE student_otp_verifications SET attempt_count = ? WHERE id = ?').run(nextAttempts, row.id);
+    const left = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+    return res.status(400).json({
+      error: left > 0 ? `Incorrect OTP. You have ${left} attempt(s) remaining.` : 'Incorrect OTP. Maximum attempts reached; request a new OTP.',
+    });
+  }
+
+  // Mark OTP verified atomically
+  db.prepare("UPDATE student_otp_verifications SET verified_at = datetime('now') WHERE id = ?").run(row.id);
+
+  // Retrieve existing registration if present (NEVER create duplicates!)
+  let reg = db
+    .prepare('SELECT * FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ?')
+    .get(row.event_id, row.prn_number.toUpperCase());
+
+  if (!reg) {
+    if (row.purpose !== 'register') {
+      return res.status(404).json({ error: 'No registration found for this event and PRN.' });
+    }
+    const p = JSON.parse(row.payload_json || '{}');
+    const regCode = generateEventRegCode();
+    const qrToken = generateQrToken(row.event_id, Date.now() % 10000);
+    const ins = db
+      .prepare(
+        `INSERT INTO event_registrations (
+          registration_code, event_id, full_name, prn_number, email, contact_number,
+          department, branch, academic_year, qr_token, registration_status, attendance_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'pending')`
+      )
+      .run(
+        regCode,
+        row.event_id,
+        p.full_name,
+        p.prn_number,
+        p.email,
+        p.contact_number,
+        p.department || 'College of Engineering',
+        p.branch,
+        p.academic_year || '2026-27',
+        qrToken
+      );
+    reg = db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(Number(ins.lastInsertRowid));
+  }
+
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(row.event_id);
+  const session = issueEventPassSession(reg.id);
+
+  res.json({
+    verified: true,
+    is_returning: row.purpose === 'retrieve_pass',
+    session_token: session.session_token,
+    expires_at: session.expires_at,
+    registration: reg,
+    event,
+  });
+});
+
+app.get('/api/event-pass/me', requireStudentEventSession, (req, res) => {
+  const s = req.studentSession;
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(s.event_id);
+  const feedback = db
+    .prepare('SELECT * FROM event_feedback WHERE event_id = ? AND event_registration_id = ?')
+    .get(s.event_id, s.event_registration_id);
+
+  // Match any issued certificate for this event + PRN (supports Certificate Design Studio PDFs!)
+  const certificate = db
+    .prepare(
+      `SELECT c.*, e.title as event_title, e.category, e.event_date, e.venue,
+              e.certificate_signatory_name, e.certificate_signatory_title,
+              u.full_name as student_name, u.prn
+       FROM certificates c
+       JOIN events e ON e.id = c.event_id
+       JOIN users u ON u.id = c.student_id
+       WHERE c.event_id = ? AND UPPER(u.prn) = UPPER(?) AND c.status = 'approved'
+       LIMIT 1`
+    )
+    .get(s.event_id, s.prn_number);
+
+  res.json({
+    registration: {
+      id: s.event_registration_id,
+      registration_code: s.registration_code,
+      event_id: s.event_id,
+      full_name: s.full_name,
+      prn_number: s.prn_number,
+      email: s.email,
+      contact_number: s.contact_number,
+      department: s.department,
+      branch: s.branch,
+      academic_year: s.academic_year,
+      qr_token: s.qr_token,
+      registration_status: s.registration_status,
+      attendance_status: s.attendance_status,
+      attendance_verified_at: s.attendance_verified_at,
+      registered_at: s.registered_at,
+    },
+    event,
+    feedback: feedback || null,
+    certificate: certificate || null,
+    session_expires_at: s.expires_at,
+  });
+});
+
+app.post('/api/event-pass/logout', requireStudentEventSession, (req, res) => {
+  const tokenHash = sha256Hex(extractStudentSessionToken(req));
+  db.prepare("UPDATE student_event_sessions SET revoked_at = datetime('now') WHERE session_token_hash = ?").run(tokenHash);
+  res.json({
+    success: true,
+    message: 'Temporary event pass session ended. Your event registration and QR pass remain safely stored.',
+  });
+});
+
+app.post('/api/event-pass/feedback', requireStudentEventSession, (req, res) => {
+  const s = req.studentSession;
+  const rating = Number(req.body?.rating);
+  const comments = String(req.body?.comments || '').trim().slice(0, 1000);
+  if (!rating || rating < 1 || rating > 5) {
+    return res.status(400).json({ error: 'Please select a rating between 1 and 5 stars.' });
+  }
+  const existing = db
+    .prepare('SELECT id FROM event_feedback WHERE event_id = ? AND event_registration_id = ?')
+    .get(s.event_id, s.event_registration_id);
+  if (existing) {
+    return res.status(409).json({ error: 'Feedback has already been submitted for this event and registration.' });
+  }
+  const ins = db
+    .prepare(
+      `INSERT INTO event_feedback (event_id, event_registration_id, rating, comments) VALUES (?, ?, ?, ?)`
+    )
+    .run(s.event_id, s.event_registration_id, rating, comments);
+  res.status(201).json({ feedback: db.prepare('SELECT * FROM event_feedback WHERE id = ?').get(Number(ins.lastInsertRowid)) });
+});
+
+// ========================
 // COORDINATOR & ATTENDANCE
 // ========================
 app.get('/api/coordinator/events', requireAuth, (req, res) => {
@@ -960,7 +1268,21 @@ app.get('/api/events/:id/roster', requireAuth, (req, res) => {
        ORDER BY u.full_name ASC`
     )
     .all(eventId);
-  res.json({ roster });
+
+  const seenPrns = new Set(roster.map((r) => String(r.prn || '').toUpperCase()));
+  const otpOnly = db
+    .prepare(
+      `SELECT id, registration_code, event_id, full_name, prn_number as prn, email, contact_number as mobile,
+              branch as branch_code, academic_year, qr_token, attendance_status, attendance_verified_at, created_at as registered_at
+       FROM event_registrations
+       WHERE event_id = ? AND registration_status = 'confirmed'
+       ORDER BY full_name ASC`
+    )
+    .all(eventId)
+    .filter((er) => !seenPrns.has(String(er.prn || '').toUpperCase()))
+    .map((er) => ({ ...er, source: 'otp_event_registration', semester: 0, id: `er-${er.id}` }));
+
+  res.json({ roster: [...roster, ...otpOnly] });
 });
 
 app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
@@ -978,23 +1300,55 @@ app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
     )
     .get(qrToken);
 
-  if (!reg) {
-    return res.status(404).json({ error: 'Invalid QR entry pass or cancelled registration.' });
-  }
-  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
-    return res.status(403).json({ error: 'You are not assigned as coordinator for this event.' });
+  if (reg) {
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
+      return res.status(403).json({ error: 'You are not assigned as coordinator for this event.' });
+    }
+    db.prepare(
+      `UPDATE registrations SET attendance_status = 'present', attendance_verified_at = datetime('now'), attendance_verified_by = ?
+       WHERE id = ?`
+    ).run(req.user.id, reg.id);
+    // Keep mirrored event_registrations in sync
+    db.prepare(
+      `UPDATE event_registrations SET attendance_status = 'present', attendance_verified_at = datetime('now'), attendance_verified_by = ?
+       WHERE UPPER(qr_token) = UPPER(?)`
+    ).run(req.user.id, qrToken);
+    return res.json({
+      verified: true,
+      alreadyPresent: reg.attendance_status === 'present',
+      record: { ...reg, attendance_status: 'present', verified_by: req.user.full_name },
+    });
   }
 
+  // Check new event-wise OTP registrations table
+  const evReg = db
+    .prepare(
+      `SELECT er.*, e.title as event_title
+       FROM event_registrations er
+       JOIN events e ON e.id = er.event_id
+       WHERE UPPER(er.qr_token) = UPPER(?) AND er.registration_status = 'confirmed'`
+    )
+    .get(qrToken);
+
+  if (!evReg) {
+    return res.status(404).json({ error: 'Invalid QR entry pass or cancelled registration.' });
+  }
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, evReg.event_id)) {
+    return res.status(403).json({ error: 'You are not assigned as coordinator for this event.' });
+  }
   db.prepare(
-    `UPDATE registrations SET attendance_status = 'present', attendance_verified_at = datetime('now'), attendance_verified_by = ?
+    `UPDATE event_registrations SET attendance_status = 'present', attendance_verified_at = datetime('now'), attendance_verified_by = ?
      WHERE id = ?`
-  ).run(req.user.id, reg.id);
+  ).run(req.user.id, evReg.id);
 
   res.json({
     verified: true,
-    alreadyPresent: reg.attendance_status === 'present',
+    alreadyPresent: evReg.attendance_status === 'present',
     record: {
-      ...reg,
+      ...evReg,
+      student_name: evReg.full_name,
+      prn: evReg.prn_number,
+      branch_code: evReg.branch,
       attendance_status: 'present',
       verified_by: req.user.full_name,
     },

@@ -16,6 +16,7 @@ import { useAuth } from '../context/AuthContext';
 import type { EventItem, Registration } from '../types';
 import { StatusBadge, Modal, EmptyState, ToastContainer, type ToastMessage } from '../components/Ui';
 import { QrPassModal } from '../components/QrPassModal';
+import { EventRegistrationOtpModal } from '../components/EventRegistrationOtpModal';
 
 export const EventsCatalogPage: React.FC = () => {
   const { meta, user } = useAuth();
@@ -29,6 +30,7 @@ export const EventsCatalogPage: React.FC = () => {
   const [events, setEvents] = useState<EventItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedEvent, setSelectedEvent] = useState<EventItem | null>(null);
+  const [otpEvent, setOtpEvent] = useState<EventItem | null>(null);
   const [qrReg, setQrReg] = useState<Registration | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -68,32 +70,9 @@ export const EventsCatalogPage: React.FC = () => {
   };
 
   const handleRegister = async (ev: EventItem) => {
-    if (!user) {
-      navigate('/login');
-      return;
-    }
-    setBusyId(ev.id);
-    try {
-      const res = await api<{ registration: Registration }>(`/api/events/${ev.id}/register`, {
-        method: 'POST',
-      });
-      toast('success', `Successfully registered for "${ev.title}"! Your QR entry pass is ready.`);
-      await loadEvents();
-      setQrReg({
-        ...res.registration,
-        event_title: ev.title,
-        category: ev.category,
-        venue: ev.venue,
-        event_date: ev.event_date,
-        start_time: ev.start_time,
-        end_time: ev.end_time,
-      });
-      setSelectedEvent(null);
-    } catch (err: any) {
-      toast('error', err.message || 'Could not register.');
-    } finally {
-      setBusyId(null);
-    }
+    // Section 14: Students register per event with Email OTP (no permanent student account or login!)
+    setSelectedEvent(null);
+    setOtpEvent(ev);
   };
 
   const openExistingPass = (ev: EventItem) => {
@@ -271,10 +250,10 @@ export const EventsCatalogPage: React.FC = () => {
                     ) : ev.status === 'published' ? (
                       <button
                         onClick={() => handleRegister(ev)}
-                        disabled={isFull || busyId === ev.id}
+                        disabled={isFull}
                         className="su-btn-primary flex-1 text-xs py-2"
                       >
-                        {isFull ? 'Full' : busyId === ev.id ? 'Registering…' : 'Register'}
+                        {isFull ? 'Full' : 'Register Now'}
                       </button>
                     ) : null}
                   </div>
@@ -403,6 +382,12 @@ export const EventsCatalogPage: React.FC = () => {
         onClose={() => setQrReg(null)}
         registration={qrReg}
         student={user}
+      />
+
+      <EventRegistrationOtpModal
+        open={Boolean(otpEvent)}
+        onClose={() => setOtpEvent(null)}
+        event={otpEvent}
       />
     </div>
   );

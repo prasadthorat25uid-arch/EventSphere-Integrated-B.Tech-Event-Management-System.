@@ -29,14 +29,13 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   const navItems: { to: string; label: string; icon: React.ReactNode }[] = [
     { to: '/events', label: 'Events', icon: <CalendarDays className="w-4 h-4" /> },
+    { to: '/my-pass', label: 'My Event Pass', icon: <QrCode className="w-4 h-4" /> },
     { to: '/verify-certificate', label: 'Verify Cert', icon: <ShieldCheck className="w-4 h-4" /> },
   ];
 
   if (user) {
     if (user.role === 'admin') {
       navItems.unshift({ to: '/admin', label: 'Admin Portal', icon: <LayoutDashboard className="w-4 h-4" /> });
-    } else {
-      navItems.unshift({ to: '/student', label: 'Student Portal', icon: <LayoutDashboard className="w-4 h-4" /> });
     }
     if (user.role === 'coordinator' || user.role === 'admin' || (user.coordinated_events_count || 0) > 0) {
       navItems.push({ to: '/coordinator', label: 'QR Attendance', icon: <QrCode className="w-4 h-4" /> });
@@ -130,13 +129,13 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </>
             ) : (
               <>
-                <Link to="/login" className="su-btn-secondary py-2 text-xs">
-                  <LogIn className="w-3.5 h-3.5" />
-                  Sign In
+                <Link to="/my-pass" className="su-btn-secondary py-2 text-xs">
+                  <QrCode className="w-3.5 h-3.5" />
+                  Event Pass (OTP)
                 </Link>
-                <Link to="/register" className="su-btn-primary py-2 text-xs">
-                  <UserPlus className="w-3.5 h-3.5" />
-                  Register
+                <Link to="/login" className="su-btn-primary py-2 text-xs">
+                  <LogIn className="w-3.5 h-3.5" />
+                  Staff Login
                 </Link>
               </>
             )}
@@ -182,11 +181,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 </button>
               ) : (
                 <>
-                  <Link to="/login" onClick={() => setMenuOpen(false)} className="su-btn-secondary w-full">
-                    Sign In
+                  <Link to="/my-pass" onClick={() => setMenuOpen(false)} className="su-btn-secondary w-full">
+                    My Event Pass (OTP)
                   </Link>
-                  <Link to="/register" onClick={() => setMenuOpen(false)} className="su-btn-primary w-full">
-                    Student Registration
+                  <Link to="/login" onClick={() => setMenuOpen(false)} className="su-btn-primary w-full">
+                    Staff Login
                   </Link>
                 </>
               )}

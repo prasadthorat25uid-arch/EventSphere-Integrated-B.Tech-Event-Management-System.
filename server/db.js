@@ -233,6 +233,61 @@ export function initDatabase() {
       details TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    -- Section 14: Event-Wise Student Registration with Email OTP (No Permanent Student Accounts)
+    CREATE TABLE IF NOT EXISTS event_registrations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      registration_code TEXT NOT NULL UNIQUE,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      full_name TEXT NOT NULL,
+      prn_number TEXT NOT NULL,
+      email TEXT NOT NULL,
+      contact_number TEXT NOT NULL,
+      department TEXT NOT NULL DEFAULT 'College of Engineering',
+      branch TEXT NOT NULL,
+      academic_year TEXT NOT NULL DEFAULT '2026-27',
+      qr_token TEXT NOT NULL UNIQUE,
+      registration_status TEXT NOT NULL CHECK(registration_status IN ('confirmed', 'cancelled')) DEFAULT 'confirmed',
+      attendance_status TEXT NOT NULL CHECK(attendance_status IN ('pending', 'present', 'absent')) DEFAULT 'pending',
+      attendance_verified_at TEXT,
+      attendance_verified_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(event_id, prn_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS student_otp_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      prn_number TEXT NOT NULL,
+      email TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK(purpose IN ('register', 'retrieve_pass')) DEFAULT 'register',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      otp_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      verified_at TEXT,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      last_sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS student_event_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_registration_id INTEGER NOT NULL REFERENCES event_registrations(id) ON DELETE CASCADE,
+      session_token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS event_feedback (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      event_registration_id INTEGER NOT NULL REFERENCES event_registrations(id) ON DELETE CASCADE,
+      rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+      comments TEXT NOT NULL DEFAULT '',
+      submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(event_id, event_registration_id)
+    );
   `);
 
   // Safe idempotent migrations for existing SQLite databases
@@ -273,6 +328,11 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_mobile_otp_student ON mobile_otp_verifications(student_id);
     CREATE INDEX IF NOT EXISTS idx_cert_tpl_event ON certificate_templates(event_id);
     CREATE INDEX IF NOT EXISTS idx_cert_audit_event ON certificate_audit_logs(event_id);
+    CREATE INDEX IF NOT EXISTS idx_ev_reg_event_prn ON event_registrations(event_id, prn_number);
+    CREATE INDEX IF NOT EXISTS idx_ev_reg_email ON event_registrations(email);
+    CREATE INDEX IF NOT EXISTS idx_st_otp_lookup ON student_otp_verifications(event_id, email, prn_number);
+    CREATE INDEX IF NOT EXISTS idx_st_sess_hash ON student_event_sessions(session_token_hash);
+    CREATE INDEX IF NOT EXISTS idx_ev_fb_event ON event_feedback(event_id);
   `);
 
   const branchCount = db.prepare('SELECT COUNT(*) as c FROM branches').get().c;
@@ -282,6 +342,59 @@ export function initDatabase() {
   const tplCount = db.prepare('SELECT COUNT(*) as c FROM certificate_templates').get().c;
   if (tplCount === 0) {
     seedCertificateTemplates();
+  }
+  const evRegCount = db.prepare('SELECT COUNT(*) as c FROM event_registrations').get().c;
+  if (evRegCount === 0) {
+    seedEventRegistrations();
+  }
+}
+
+export function generateEventRegCode() {
+  const count = db.prepare('SELECT COUNT(*) as c FROM event_registrations').get().c + 1;
+  return `EVT-${String(count).padStart(3, '0')}`;
+}
+
+function seedEventRegistrations() {
+  // Mirror existing student registrations into event_registrations so OTP pass retrieval works immediately for demo records
+  const rows = db
+    .prepare(
+      `SELECT r.event_id, r.qr_token, r.attendance_status, r.attendance_verified_at, r.attendance_verified_by,
+              u.full_name, u.prn, u.email, u.mobile, u.department, COALESCE(b.code, 'CSE') as branch_code, u.academic_year
+       FROM registrations r
+       JOIN users u ON u.id = r.student_id
+       LEFT JOIN branches b ON b.id = u.branch_id
+       WHERE r.status = 'registered'
+       ORDER BY r.id ASC`
+    )
+    .all();
+
+  const ins = db.prepare(`
+    INSERT OR IGNORE INTO event_registrations (
+      registration_code, event_id, full_name, prn_number, email, contact_number,
+      department, branch, academic_year, qr_token, registration_status,
+      attendance_status, attendance_verified_at, attendance_verified_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)
+  `);
+
+  let seq = 1;
+  for (const r of rows) {
+    const code = `EVT-${String(seq).padStart(3, '0')}`;
+    ins.run(
+      code,
+      r.event_id,
+      r.full_name,
+      r.prn.toUpperCase(),
+      r.email.toLowerCase(),
+      r.mobile,
+      r.department || 'College of Engineering',
+      r.branch_code,
+      r.academic_year || '2026-27',
+      r.qr_token,
+      r.attendance_status || 'pending',
+      r.attendance_verified_at || null,
+      r.attendance_verified_by || null
+    );
+    seq++;
   }
 }
 

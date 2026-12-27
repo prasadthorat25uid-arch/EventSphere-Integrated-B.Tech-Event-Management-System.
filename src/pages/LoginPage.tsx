@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { LogIn, AlertCircle, Shield, UserCheck, GraduationCap, KeyRound } from 'lucide-react';
+import { LogIn, AlertCircle, Shield, UserCheck, KeyRound, Mail, ArrowRight } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { AuthIdentityHeader } from '../components/UniversityBrand';
 
@@ -16,18 +16,6 @@ const DEMO_ACCOUNTS = [
     email: 'coord.ibtech@sanjivani.edu.in',
     pass: 'Coord@2026',
     icon: <UserCheck className="w-4 h-4 text-teal-700" />,
-  },
-  {
-    roleLabel: 'Student – CSE (Sem 4)',
-    email: 'aarav.patil@sanjivani.edu.in',
-    pass: 'Student@2026',
-    icon: <GraduationCap className="w-4 h-4 text-amber-700" />,
-  },
-  {
-    roleLabel: 'Student – AIML (Sem 4)',
-    email: 'diya.sharma@sanjivani.edu.in',
-    pass: 'Student@2026',
-    icon: <GraduationCap className="w-4 h-4 text-indigo-700" />,
   },
 ];
 
@@ -68,10 +56,22 @@ export const LoginPage: React.FC = () => {
         <AuthIdentityHeader />
 
         <div className="su-card p-6 sm:p-8">
-          <h2 className="text-lg font-bold text-slate-900">Portal Sign In</h2>
+          <h2 className="text-lg font-bold text-slate-900">HOD, Admin & Coordinator Sign In</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Sign in with your Sanjivani University Email or PRN Number
+            Permanent login accounts are exclusively for authorized faculty admins and event coordinators.
           </p>
+
+          <div className="mt-4 rounded-xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2">
+              <Mail className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+              <span>
+                <strong>Students do not need an account or password!</strong> Register separately per event using Email OTP.
+              </span>
+            </div>
+            <Link to="/my-pass" className="shrink-0 font-bold text-[#1B365D] hover:underline inline-flex items-center gap-1">
+              My Event Pass <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
 
           {error && (
             <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
@@ -116,18 +116,18 @@ export const LoginPage: React.FC = () => {
           </form>
 
           <p className="mt-5 text-center text-xs text-slate-600">
-            New Integrated B.Tech student?{' '}
-            <Link to="/register" className="font-bold text-[#1B365D] hover:text-[#D97706] hover:underline">
-              Create your student account
+            Looking to register for an event as a student?{' '}
+            <Link to="/events" className="font-bold text-[#1B365D] hover:text-[#D97706] hover:underline">
+              Browse Events & Register via Email OTP
             </Link>
           </p>
         </div>
 
-        {/* Convenient role-based demo credentials for evaluation */}
+        {/* Staff demo credentials for evaluation */}
         <div className="su-card p-5">
           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600 mb-3">
             <KeyRound className="w-3.5 h-3.5 text-[#D97706]" />
-            Department Demo Accounts (Click to Autofill)
+            Authorized Staff Demo Accounts (Click to Autofill)
           </div>
           <div className="grid sm:grid-cols-2 gap-2.5">
             {DEMO_ACCOUNTS.map((acc) => (
