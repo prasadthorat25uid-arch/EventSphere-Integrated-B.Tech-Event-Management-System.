@@ -46,13 +46,13 @@ export const StatCard: React.FC<{
     teal: 'bg-teal-100 text-teal-700',
   };
   return (
-    <div className="su-card p-5 flex items-start justify-between gap-4">
-      <div className="min-w-0">
-        <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">{label}</p>
-        <p className="mt-2 text-2xl sm:text-3xl font-extrabold text-slate-900 tabular-nums">{value}</p>
+    <div className="su-card p-4 flex items-start justify-between gap-2.5 overflow-hidden">
+      <div className="min-w-0 flex-1">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 leading-tight break-words">{label}</p>
+        <p className="mt-1.5 text-2xl sm:text-3xl font-extrabold text-slate-900 tabular-nums">{value}</p>
         {sublabel && <p className="mt-1 text-xs text-slate-500">{sublabel}</p>}
       </div>
-      <div className={`shrink-0 rounded-xl p-3 ${iconBg[accent]}`}>{icon}</div>
+      <div className={`shrink-0 rounded-xl p-2.5 ${iconBg[accent]}`}>{icon}</div>
     </div>
   );
 };

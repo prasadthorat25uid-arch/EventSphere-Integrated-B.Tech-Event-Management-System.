@@ -413,6 +413,22 @@ export function initDatabase() {
       details TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS event_feedback_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      feedback_id INTEGER NOT NULL,
+      event_id INTEGER NOT NULL,
+      event_registration_id INTEGER NOT NULL,
+      rating INTEGER,
+      what_learned TEXT,
+      what_liked TEXT,
+      suggestions TEXT,
+      comments TEXT,
+      photo_url TEXT,
+      previous_status TEXT,
+      review_note TEXT,
+      archived_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe idempotent migrations for coordinator permissions

@@ -74,6 +74,17 @@ export const ManualCertificatesPanel: React.FC<{
     await load();
   };
 
+  const rejectCert = async (certId: number) => {
+    const reason = window.prompt('Reason for rejecting this certificate PDF:');
+    if (reason === null) return;
+    await api(`/api/admin/manual-certs/${certId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason || 'Incorrect PDF uploaded.' }),
+    });
+    toast('info', 'Certificate PDF rejected. Please replace with the correct file.');
+    await load();
+  };
+
   const markWaStatus = async (certId: number, status: 'MANUALLY_SENT' | 'DELIVERY_NOT_CONFIRMED') => {
     await api(`/api/admin/manual-certs/${certId}/whatsapp-status`, {
       method: 'POST',
@@ -172,9 +183,14 @@ export const ManualCertificatesPanel: React.FC<{
                     </span>
                   )}
                   {r.cert_id && r.cert_approval_status !== 'approved' && (
-                    <button onClick={() => approveCert(r.cert_id)} className="rounded px-2 py-1 text-[10px] font-bold bg-emerald-600 text-white hover:bg-emerald-700 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3" /> Approve
-                    </button>
+                    <>
+                      <button onClick={() => approveCert(r.cert_id)} className="rounded px-2 py-1 text-[10px] font-bold bg-emerald-600 text-white hover:bg-emerald-700 inline-flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3" /> Approve
+                      </button>
+                      <button onClick={() => rejectCert(r.cert_id)} className="rounded px-2 py-1 text-[10px] font-bold bg-rose-50 text-rose-700 hover:bg-rose-100">
+                        Reject
+                      </button>
+                    </>
                   )}
                   {r.cert_id && r.cert_approval_status === 'approved' && (
                     <div className="flex flex-wrap justify-end gap-1 pt-1">

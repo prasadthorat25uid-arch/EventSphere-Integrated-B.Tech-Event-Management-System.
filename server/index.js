@@ -45,6 +45,7 @@ import {
   saveGeneratedPdf,
 } from './certificatePdf.js';
 import { getSupabaseConfig, verifyViaSupabaseAuth } from './supabaseAuth.js';
+import { isSupabaseDbConfigured } from './supabaseStore.js';
 import {
   sendSms,
   notifyAdminSms,
@@ -338,7 +339,7 @@ function optionalAuth(req, _res, next) {
     const payload = verifyToken(token);
     if (payload?.sub && payload.purpose !== 'hod_reauth') {
       const user = getUserById(payload.sub);
-      if (user && user.is_active && (payload.tv === undefined || Number(payload.tv) === Number(user.token_version || 1))) {
+      if (user && user.is_active && (process.env.VERCEL || payload.tv === undefined || Number(payload.tv) === Number(user.token_version || 1))) {
         req.user = user;
       }
     }
@@ -395,6 +396,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
     node: process.version,
+    databaseMode: isSupabaseDbConfigured() ? 'supabase_postgres_ready' : 'sqlite_local_ephemeral_on_vercel',
     supabaseAuthConfigured: sb.configured,
     supabaseServiceRoleConfigured: sb.hasServiceRole,
   });
@@ -1759,6 +1761,15 @@ app.post('/api/post-event/feedback', requirePostEventSession, uploadFeedbackPhot
   const comments = String(req.body?.comments || '').trim().slice(0, 1000);
 
   if (existing) {
+    // Preserve previous feedback submission in audit history before overwriting
+    db.prepare(
+      `INSERT INTO event_feedback_history (feedback_id, event_id, event_registration_id, rating, what_learned, what_liked, suggestions, comments, photo_url, previous_status, review_note)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      existing.id, existing.event_id, existing.event_registration_id,
+      existing.rating, existing.what_learned, existing.what_liked, existing.suggestions, existing.comments,
+      existing.photo_url, existing.status, existing.review_note
+    );
     db.prepare(
       `UPDATE event_feedback SET rating=?, what_learned=?, what_liked=?, suggestions=?, comments=?, photo_url=?, status='pending_review', review_note='', updated_at=datetime('now') WHERE id=?`
     ).run(rating, whatLearned, whatLiked, suggestions, comments, photoUrl, existing.id);
@@ -3739,6 +3750,20 @@ app.post('/api/admin/manual-certs/:id/approve', requireAuth, requireRole('admin'
   ).run(req.user.id, id);
   recordAdminAudit(req.user, 'manual_cert_approved', 'manual_certificates', id, `Approved original PDF for ${cert.prn_number} (WhatsApp Ready)`);
   res.json({ success: true, whatsapp_status: 'WHATSAPP_READY' });
+});
+
+app.post('/api/admin/manual-certs/:id/reject', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const reason = String(req.body?.reason || 'Certificate PDF rejected by admin; please upload a corrected PDF.').trim();
+  const cert = db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(id);
+  if (!cert) return res.status(404).json({ error: 'Certificate not found.' });
+  db.prepare(
+    `UPDATE manual_certificates
+     SET approval_status = 'rejected', whatsapp_status = 'REJECTED', last_error = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(reason, id);
+  recordAdminAudit(req.user, 'manual_cert_rejected', 'manual_certificates', id, `Rejected PDF for ${cert.prn_number}: ${reason}`);
+  res.json({ success: true, approval_status: 'rejected', whatsapp_status: 'REJECTED' });
 });
 
 app.post('/api/admin/manual-certs/:id/whatsapp-status', requireAuth, requireRole('admin'), (req, res) => {
