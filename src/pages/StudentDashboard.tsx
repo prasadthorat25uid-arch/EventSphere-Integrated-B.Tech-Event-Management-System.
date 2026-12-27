@@ -14,10 +14,11 @@ import {
   UserCheck,
   Hourglass,
   ExternalLink,
+  Bell,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../context/AuthContext';
-import type { Certificate, EventItem, ParticipationPhoto, Registration, User } from '../types';
+import type { Certificate, EventItem, ParticipationPhoto, Registration, SecurityNotification, User } from '../types';
 import { StatCard, StatusBadge, EmptyState, Modal, ToastContainer, type ToastMessage } from '../components/Ui';
 import { QrPassModal } from '../components/QrPassModal';
 import { CertificateModal } from '../components/CertificateModal';
@@ -56,6 +57,8 @@ export const StudentDashboard: React.FC = () => {
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [busyEventId, setBusyEventId] = useState<number | null>(null);
+  const [notifications, setNotifications] = useState<SecurityNotification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const profileInputRef = useRef<HTMLInputElement>(null);
 
@@ -67,8 +70,13 @@ export const StudentDashboard: React.FC = () => {
 
   const load = useCallback(async () => {
     try {
-      const res = await api<StudentDashboardData>('/api/student/dashboard');
+      const [res, notif] = await Promise.all([
+        api<StudentDashboardData>('/api/student/dashboard'),
+        api<{ notifications: SecurityNotification[]; unreadCount: number }>('/api/notifications'),
+      ]);
       setData(res);
+      setNotifications(notif.notifications);
+      setUnreadCount(notif.unreadCount);
       if (res.registrations.length > 0 && !photoEventId) {
         setPhotoEventId(String(res.registrations[0].event_id));
       }
@@ -78,6 +86,12 @@ export const StudentDashboard: React.FC = () => {
       setLoading(false);
     }
   }, [photoEventId]);
+
+  const markNotificationsRead = async () => {
+    await api('/api/notifications/read-all', { method: 'POST' });
+    setUnreadCount(0);
+    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+  };
 
   useEffect(() => {
     load();
@@ -277,6 +291,30 @@ export const StudentDashboard: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {/* Security Notifications Banner */}
+      {notifications.length > 0 && (
+        <div className="su-card p-4 border-l-4 border-l-[#D97706]">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#1B365D] flex items-center gap-1.5">
+              <Bell className="w-4 h-4 text-[#D97706]" />
+              Account Security Alerts {unreadCount > 0 && <span className="rounded-full bg-rose-600 text-white px-2 py-0.5 text-[10px]">{unreadCount} new</span>}
+            </p>
+            {unreadCount > 0 && (
+              <button onClick={markNotificationsRead} className="text-[11px] font-semibold text-[#1B365D] hover:underline">
+                Mark all read
+              </button>
+            )}
+          </div>
+          <div className="space-y-1.5 max-h-28 overflow-y-auto">
+            {notifications.slice(0, 3).map((n) => (
+              <div key={n.id} className={`rounded-lg px-3 py-2 text-xs ${n.is_read ? 'bg-slate-50 text-slate-600' : 'bg-amber-50 text-amber-950 font-medium border border-amber-200'}`}>
+                <span className="font-bold">{n.title}:</span> {n.message}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -607,6 +645,15 @@ export const StudentDashboard: React.FC = () => {
                       >
                         View / Print PDF
                       </button>
+                      {c.generated_pdf_url && (
+                        <a
+                          href={c.generated_pdf_url}
+                          download={c.generated_filename || undefined}
+                          className="su-btn-accent text-xs py-2"
+                        >
+                          Download PDF <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      )}
                       {c.file_url && (
                         <a href={c.file_url} target="_blank" rel="noreferrer" className="su-btn-secondary text-xs py-2">
                           Original File <ExternalLink className="w-3.5 h-3.5" />

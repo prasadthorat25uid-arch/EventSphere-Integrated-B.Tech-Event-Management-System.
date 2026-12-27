@@ -45,7 +45,7 @@ Server runs at `http://localhost:4000` (Vite dev client runs at `http://localhos
 
 | Role | Email / PRN | Password |
 | --- | --- | --- |
-| Faculty Admin (HOD) | `hodibtech@sanjivani.edu.in` | `Admin@2026` |
+| Faculty Admin (HOD) | `hodibtech@sanjivani.edu.in` | `8010989708` |
 | Event Coordinator | `coord.ibtech@sanjivani.edu.in` | `Coord@2026` |
 | Student – CSE (Sem 4) | `aarav.patil@sanjivani.edu.in` / `SU24IBCSE001` | `Student@2026` |
 | Student – AIML (Sem 4) | `diya.sharma@sanjivani.edu.in` / `SU24IBAIML014` | `Student@2026` |

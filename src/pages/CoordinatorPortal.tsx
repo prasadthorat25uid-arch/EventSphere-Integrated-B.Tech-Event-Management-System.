@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { QrCode, CheckCircle2, XCircle, Clock, Users, Search } from 'lucide-react';
+import { QrCode, CheckCircle2, XCircle, Clock, Users, Search, Sparkles } from 'lucide-react';
 import { api } from '../api';
 import type { EventItem, Registration } from '../types';
 import { StatusBadge, EmptyState, ToastContainer, type ToastMessage } from '../components/Ui';
+import { CertificateDesignStudio } from './admin/CertificateDesignStudio';
 
 export const CoordinatorPortal: React.FC = () => {
   const [events, setEvents] = useState<EventItem[]>([]);
+  const [viewMode, setViewMode] = useState<'attendance' | 'studio'>('attendance');
   const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
   const [roster, setRoster] = useState<Registration[]>([]);
   const [qrInput, setQrInput] = useState('');
@@ -89,17 +91,40 @@ export const CoordinatorPortal: React.FC = () => {
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
       <ToastContainer toasts={toasts} onDismiss={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
 
-      <div>
-        <p className="text-xs font-bold uppercase tracking-widest text-[#D97706]">
-          Event Check-In Desk • Sanjivani University
-        </p>
-        <h1 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#1B365D]">
-          Coordinator QR Attendance Verification
-        </h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Scan or enter student QR entry pass tokens, or manage manual attendance for assigned events.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-widest text-[#D97706]">
+            Event Check-In Desk • Sanjivani University
+          </p>
+          <h1 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#1B365D]">
+            {viewMode === 'studio' ? 'Certificate Design Studio' : 'Coordinator QR Attendance Verification'}
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            {viewMode === 'studio'
+              ? 'Design, preview, assign, and bulk-generate certificates for your authorized events.'
+              : 'Scan or enter student QR entry pass tokens, or manage manual attendance for assigned events.'}
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            onClick={() => setViewMode('attendance')}
+            className={viewMode === 'attendance' ? 'su-btn-primary text-xs' : 'su-btn-secondary text-xs'}
+          >
+            <QrCode className="w-4 h-4" /> QR Attendance
+          </button>
+          <button
+            onClick={() => setViewMode('studio')}
+            className={viewMode === 'studio' ? 'su-btn-accent text-xs' : 'su-btn-secondary text-xs'}
+          >
+            <Sparkles className="w-4 h-4" /> Certificate Studio
+          </button>
+        </div>
       </div>
+
+      {viewMode === 'studio' ? (
+        <CertificateDesignStudio events={events} onRefreshEvents={loadEvents} toast={toast} />
+      ) : (
+      <>
 
       {/* QR Verification Box */}
       <div className="su-card p-6 border-l-4 border-l-[#1B365D]">
@@ -238,6 +263,8 @@ export const CoordinatorPortal: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

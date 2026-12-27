@@ -13,16 +13,30 @@ import {
   hashPassword,
   verifyPassword,
   signToken,
+  signShortToken,
   verifyToken,
   extractToken,
+  sha256Hex,
+  generateTemporaryPassword,
+  generateResetToken,
+  generateOtpCode,
 } from './auth.js';
+
+const AUTHORIZED_HOD_EMAIL = 'hodibtech@sanjivani.edu.in';
+import JSZip from 'jszip';
 import {
   uploadProfilePhoto,
   uploadParticipationPhoto,
   uploadCertificateFile,
   uploadTemplateFile,
+  uploadStudioAsset,
   safeUploadPath,
 } from './uploads.js';
+import {
+  generateCertificatePdfBytes,
+  buildCertificateFilename,
+  saveGeneratedPdf,
+} from './certificatePdf.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -58,8 +72,41 @@ function formatUser(row) {
     designation: row.designation,
     photo_url: row.photo_url,
     is_active: Boolean(row.is_active),
+    mobile_verified: Boolean(row.mobile_verified ?? 1),
+    activation_status: row.activation_status || (row.is_active ? 'active' : 'deactivated'),
+    must_change_password: Boolean(row.must_change_password),
+    last_login_at: row.last_login_at || null,
+    last_password_change_at: row.last_password_change_at || row.created_at || null,
     created_at: row.created_at,
   };
+}
+
+function recordAudit(studentId, action, actor, details = '', deliveryChannel = null) {
+  db.prepare(
+    `INSERT INTO account_audit_logs (student_id, action, delivery_channel, initiated_by, initiated_by_name, initiated_by_email, details)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    studentId ?? null,
+    action,
+    deliveryChannel,
+    actor?.id ?? null,
+    actor?.full_name || 'System',
+    actor?.email || 'system@sanjivani.edu.in',
+    details
+  );
+}
+
+function pushNotification(userId, title, message, type = 'security') {
+  if (!userId) return;
+  db.prepare(
+    `INSERT INTO student_notifications (user_id, type, title, message) VALUES (?, ?, ?, ?)`
+  ).run(userId, type, title, message);
+}
+
+function getHodUser() {
+  return db
+    .prepare("SELECT * FROM users WHERE LOWER(email) = LOWER(?) AND role = 'admin' LIMIT 1")
+    .get(AUTHORIZED_HOD_EMAIL);
 }
 
 function getUserById(id) {
@@ -78,12 +125,48 @@ function requireAuth(req, res, next) {
   const token = extractToken(req);
   if (!token) return res.status(401).json({ error: 'Authentication required.' });
   const payload = verifyToken(token);
-  if (!payload?.sub) return res.status(401).json({ error: 'Invalid or expired session.' });
+  if (!payload?.sub || payload.purpose === 'hod_reauth') {
+    return res.status(401).json({ error: 'Invalid or expired session.' });
+  }
   const user = getUserById(payload.sub);
   if (!user || !user.is_active) {
     return res.status(401).json({ error: 'Account not found or deactivated.' });
   }
+  if (payload.tv !== undefined && Number(payload.tv) !== Number(user.token_version || 1)) {
+    return res.status(401).json({ error: 'Your session has been revoked. Please sign in again.' });
+  }
   req.user = user;
+  next();
+}
+
+function requireHodSuperAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Authentication required.' });
+  if (
+    req.user.role !== 'admin' ||
+    String(req.user.email || '').toLowerCase() !== AUTHORIZED_HOD_EMAIL
+  ) {
+    return res.status(403).json({
+      error: 'Restricted action: only the authorized HOD Super Admin (hodibtech@sanjivani.edu.in) can perform student password resets and account security actions.',
+    });
+  }
+  next();
+}
+
+function requireHodReauth(req, res, next) {
+  const reauthToken = String(req.headers['x-hod-reauth-token'] || '').trim();
+  if (!reauthToken) {
+    return res.status(428).json({
+      error: 'Fresh HOD authentication required. Please confirm your password to proceed.',
+      code: 'REAUTH_REQUIRED',
+    });
+  }
+  const payload = verifyToken(reauthToken);
+  if (!payload || payload.purpose !== 'hod_reauth' || Number(payload.sub) !== Number(req.user.id)) {
+    return res.status(428).json({
+      error: 'Your fresh authentication has expired. Please re-enter your HOD password.',
+      code: 'REAUTH_REQUIRED',
+    });
+  }
   next();
 }
 
@@ -98,15 +181,21 @@ function requireRole(...roles) {
 }
 
 function optionalAuth(req, _res, next) {
-  const token = extractToken(req);
-  if (token) {
+  if (optionalPayloadOk(req)) {
+    const token = extractToken(req);
     const payload = verifyToken(token);
-    if (payload?.sub) {
+    if (payload?.sub && payload.purpose !== 'hod_reauth') {
       const user = getUserById(payload.sub);
-      if (user && user.is_active) req.user = user;
+      if (user && user.is_active && (payload.tv === undefined || Number(payload.tv) === Number(user.token_version || 1))) {
+        req.user = user;
+      }
     }
   }
   next();
+}
+
+function optionalPayloadOk(req) {
+  return Boolean(extractToken(req));
 }
 
 function isCoordinatorForEvent(userId, eventId) {
@@ -281,8 +370,10 @@ app.post('/api/auth/register', (req, res) => {
       );
 
     const user = getUserById(Number(result.lastInsertRowid));
-    const token = signToken({ sub: user.id, role: user.role });
-    res.status(201).json({ token, user: formatUser(user) });
+    db.prepare("UPDATE users SET last_login_at = datetime('now'), last_password_change_at = datetime('now'), mobile_verified = 1, activation_status = 'active' WHERE id = ?").run(user.id);
+    const fresh = getUserById(user.id);
+    const token = signToken({ sub: fresh.id, role: fresh.role, tv: fresh.token_version || 1 });
+    res.status(201).json({ token, user: formatUser(fresh) });
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: 'PRN Number or Email is already registered.' });
@@ -311,18 +402,175 @@ app.post('/api/auth/login', (req, res) => {
   if (!user || !verifyPassword(password, user.password_hash)) {
     return res.status(401).json({ error: 'Invalid credentials. Please check your email/PRN and password.' });
   }
-  if (!user.is_active) {
-    return res.status(403).json({ error: 'This account has been deactivated by the department administrator.' });
+  if (!user.is_active || user.activation_status === 'deactivated') {
+    return res.status(403).json({ error: 'This account has been deactivated by the HOD. Please contact hodibtech@sanjivani.edu.in.' });
   }
 
-  const token = signToken({ sub: user.id, role: user.role });
+  db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
+  const freshUser = getUserById(user.id);
+  const token = signToken({ sub: freshUser.id, role: freshUser.role, tv: freshUser.token_version || 1 });
   const coordCount = db
     .prepare('SELECT COUNT(*) as c FROM event_coordinators WHERE user_id = ?')
-    .get(user.id).c;
+    .get(freshUser.id).c;
   res.json({
     token,
-    user: { ...formatUser(user), coordinated_events_count: coordCount },
+    user: { ...formatUser(freshUser), coordinated_events_count: coordCount },
   });
+});
+
+// ========================
+// PASSWORD RESET, CHANGE & NOTIFICATIONS
+// ========================
+app.get('/api/auth/reset-password/validate', (req, res) => {
+  const rawToken = String(req.query?.token || '').trim();
+  if (!rawToken) return res.status(400).json({ valid: false, error: 'Reset token is missing.' });
+  const tokenHash = sha256Hex(rawToken);
+  const row = db
+    .prepare(
+      `SELECT t.*, u.full_name, u.prn, u.email
+       FROM password_reset_tokens t
+       JOIN users u ON u.id = t.student_id
+       WHERE t.token_hash = ?`
+    )
+    .get(tokenHash);
+
+  if (!row) return res.status(404).json({ valid: false, error: 'Invalid or unrecognized password reset link.' });
+  if (row.used_at) return res.status(410).json({ valid: false, error: 'This reset link has already been used and invalidated.' });
+  if (row.invalidated_at) return res.status(410).json({ valid: false, error: 'This reset link has been invalidated by a newer request or session revocation.' });
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    return res.status(410).json({ valid: false, error: 'This reset link has expired. Please request a new reset from the HOD.' });
+  }
+  res.json({
+    valid: true,
+    student: { full_name: row.full_name, prn: row.prn, email: row.email },
+    expires_at: row.expires_at,
+  });
+});
+
+app.post('/api/auth/reset-password/complete', (req, res) => {
+  const { token: rawToken, new_password, confirm_password } = req.body || {};
+  if (!rawToken) return res.status(400).json({ error: 'Reset token is required.' });
+  if (!new_password || String(new_password).length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+  }
+  if (new_password !== confirm_password) {
+    return res.status(400).json({ error: 'Passwords do not match.' });
+  }
+
+  const tokenHash = sha256Hex(String(rawToken).trim());
+  const row = db.prepare('SELECT * FROM password_reset_tokens WHERE token_hash = ?').get(tokenHash);
+  if (!row || row.used_at || row.invalidated_at || new Date(row.expires_at).getTime() < Date.now()) {
+    return res.status(410).json({ error: 'This reset link is invalid, expired, or has already been used.' });
+  }
+
+  const student = getUserById(row.student_id);
+  if (!student) return res.status(404).json({ error: 'Student account not found.' });
+
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `UPDATE users
+     SET password_hash = ?, must_change_password = 0, activation_status = 'active', is_active = 1,
+         token_version = token_version + 1, last_password_change_at = datetime('now')
+     WHERE id = ?`
+  ).run(hashPassword(new_password), student.id);
+
+  // Invalidate this and any other open tokens for this student
+  db.prepare("UPDATE password_reset_tokens SET used_at = ? WHERE id = ?").run(nowIso, row.id);
+  db.prepare(
+    "UPDATE password_reset_tokens SET invalidated_at = ? WHERE student_id = ? AND id != ? AND used_at IS NULL AND invalidated_at IS NULL"
+  ).run(nowIso, student.id, row.id);
+
+  recordAudit(
+    student.id,
+    'password_changed_by_student',
+    student,
+    'Student created a new password via one-time reset link. Token invalidated and prior sessions revoked.',
+    row.delivery_channel
+  );
+  pushNotification(
+    student.id,
+    'Password Reset Completed',
+    'Your EventSphere password was successfully updated. All previous sessions were signed out for your security.'
+  );
+  const hod = getHodUser();
+  if (hod) {
+    pushNotification(
+      hod.id,
+      `Reset Completed: ${student.full_name}`,
+      `${student.full_name} (${student.prn}) completed their one-time password reset and created a new password.`
+    );
+  }
+  res.json({ success: true, message: 'Password updated successfully. You may now sign in.' });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { current_password, new_password, confirm_password } = req.body || {};
+  const isForced = Boolean(req.user.must_change_password);
+  if (!isForced && (!current_password || !verifyPassword(current_password, req.user.password_hash))) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+  if (!new_password || String(new_password).length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+  }
+  if (new_password !== confirm_password) {
+    return res.status(400).json({ error: 'New password and confirmation do not match.' });
+  }
+  if (verifyPassword(new_password, req.user.password_hash)) {
+    return res.status(400).json({ error: 'Please choose a new password different from your temporary/current password.' });
+  }
+
+  db.prepare(
+    `UPDATE users
+     SET password_hash = ?, must_change_password = 0, activation_status = 'active',
+         token_version = token_version + 1, last_password_change_at = datetime('now')
+     WHERE id = ?`
+  ).run(hashPassword(new_password), req.user.id);
+
+  // Invalidate any pending reset links
+  db.prepare(
+    "UPDATE password_reset_tokens SET invalidated_at = datetime('now') WHERE student_id = ? AND used_at IS NULL AND invalidated_at IS NULL"
+  ).run(req.user.id);
+
+  recordAudit(
+    req.user.id,
+    'password_changed_by_student',
+    req.user,
+    isForced ? 'Student completed forced password change after sign-in.' : 'Student changed their password.'
+  );
+  pushNotification(
+    req.user.id,
+    'Password Changed',
+    'Your EventSphere password has been changed and other active sessions were revoked.'
+  );
+  if (isForced) {
+    const hod = getHodUser();
+    if (hod && hod.id !== req.user.id) {
+      pushNotification(
+        hod.id,
+        `Password Reset Completed: ${req.user.full_name}`,
+        `${req.user.full_name} (${req.user.prn}) completed their required password change on login.`
+      );
+    }
+  }
+
+  const updated = getUserById(req.user.id);
+  const freshToken = signToken({ sub: updated.id, role: updated.role, tv: updated.token_version || 1 });
+  res.json({ success: true, token: freshToken, user: formatUser(updated) });
+});
+
+app.get('/api/notifications', requireAuth, (req, res) => {
+  const notifications = db
+    .prepare('SELECT * FROM student_notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
+    .all(req.user.id);
+  const unreadCount = db
+    .prepare('SELECT COUNT(*) as c FROM student_notifications WHERE user_id = ? AND is_read = 0')
+    .get(req.user.id).c;
+  res.json({ notifications, unreadCount });
+});
+
+app.post('/api/notifications/read-all', requireAuth, (req, res) => {
+  db.prepare('UPDATE student_notifications SET is_read = 1 WHERE user_id = ?').run(req.user.id);
+  res.json({ success: true });
 });
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
@@ -775,6 +1023,436 @@ app.patch('/api/attendance/:registrationId', requireAuth, (req, res) => {
     regId
   );
   res.json({ success: true, attendance_status });
+});
+
+// ========================
+// HOD SUPER ADMIN: PASSWORD RESET & ACCOUNT MANAGEMENT
+// ========================
+app.post('/api/admin/reauth', requireAuth, requireHodSuperAdmin, (req, res) => {
+  const { password } = req.body || {};
+  if (!password || !verifyPassword(password, req.user.password_hash)) {
+    return res.status(401).json({ error: 'Invalid HOD password. Fresh authentication failed.' });
+  }
+  const expiresIn = 600; // 10 minutes
+  const reauthToken = signShortToken({ sub: req.user.id, purpose: 'hod_reauth' }, expiresIn);
+  res.json({
+    reauth_token: reauthToken,
+    expires_at: new Date(Date.now() + expiresIn * 1000).toISOString(),
+    hod: {
+      full_name: req.user.full_name,
+      email: req.user.email,
+      designation: req.user.designation,
+    },
+  });
+});
+
+app.get('/api/admin/accounts', requireAuth, requireHodSuperAdmin, (req, res) => {
+  const { search, department, branch, semester, status } = req.query;
+  const where = ["u.role = 'student'"];
+  const params = [];
+
+  if (search?.trim()) {
+    const q = `%${search.trim()}%`;
+    where.push('(u.full_name LIKE ? OR u.prn LIKE ? OR u.email LIKE ?)');
+    params.push(q, q, q);
+  }
+  if (department && department !== 'all') {
+    where.push('u.department = ?');
+    params.push(department);
+  }
+  if (branch && branch !== 'all') {
+    where.push('b.code = ?');
+    params.push(branch);
+  }
+  if (semester && semester !== 'all') {
+    where.push('u.semester = ?');
+    params.push(Number(semester));
+  }
+  if (status && status !== 'all') {
+    if (status === 'force_change') {
+      where.push('u.must_change_password = 1');
+    } else {
+      where.push('u.activation_status = ?');
+      params.push(status);
+    }
+  }
+
+  const students = db
+    .prepare(
+      `SELECT u.*, b.code as branch_code, b.name as branch_name,
+              (SELECT COUNT(*) FROM password_reset_tokens t WHERE t.student_id = u.id) as reset_count,
+              (SELECT COUNT(*) FROM password_reset_tokens t WHERE t.student_id = u.id AND t.used_at IS NULL AND t.invalidated_at IS NULL AND t.expires_at > datetime('now')) as active_reset_links
+       FROM users u
+       LEFT JOIN branches b ON b.id = u.branch_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY u.full_name ASC`
+    )
+    .all(...params)
+    .map((r) => ({
+      ...formatUser(r),
+      reset_count: r.reset_count,
+      active_reset_links: r.active_reset_links,
+    }));
+
+  const stats = {
+    total: db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'student'").get().c,
+    active: db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'student' AND activation_status = 'active' AND is_active = 1").get().c,
+    deactivated: db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'student' AND (activation_status = 'deactivated' OR is_active = 0)").get().c,
+    pendingActivation: db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'student' AND activation_status = 'pending_activation'").get().c,
+    forcePasswordChange: db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'student' AND must_change_password = 1").get().c,
+    totalResets: db.prepare('SELECT COUNT(*) as c FROM password_reset_tokens').get().c,
+  };
+
+  res.json({ students, stats });
+});
+
+app.get('/api/admin/accounts/:id/history', requireAuth, requireHodSuperAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const student = getUserById(id);
+  if (!student || student.role !== 'student') {
+    return res.status(404).json({ error: 'Student account not found.' });
+  }
+  const resetHistory = db
+    .prepare(
+      `SELECT id, student_id, reset_type, delivery_channel, initiated_by_name, initiated_by_email,
+              expires_at, used_at, invalidated_at, created_at
+       FROM password_reset_tokens
+       WHERE student_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(id);
+  const auditLogs = db
+    .prepare(
+      `SELECT * FROM account_audit_logs WHERE student_id = ? ORDER BY created_at DESC LIMIT 50`
+    )
+    .all(id);
+  res.json({ student: formatUser(student), resetHistory, auditLogs });
+});
+
+app.post(
+  '/api/admin/accounts/:id/reset-password',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const studentId = Number(req.params.id);
+    const { mode = 'one_time_link', delivery_channel = 'both', reason = '' } = req.body || {};
+    if (!['one_time_link', 'temporary_password'].includes(mode)) {
+      return res.status(400).json({ error: 'Invalid reset mode.' });
+    }
+    if (!['email', 'mobile', 'both'].includes(delivery_channel)) {
+      return res.status(400).json({ error: 'Invalid delivery channel.' });
+    }
+
+    const student = getUserById(studentId);
+    if (!student || student.role !== 'student') {
+      return res.status(404).json({ error: 'Student account not found.' });
+    }
+
+    // Invalidate any prior active reset tokens for this student
+    db.prepare(
+      "UPDATE password_reset_tokens SET invalidated_at = datetime('now') WHERE student_id = ? AND used_at IS NULL AND invalidated_at IS NULL"
+    ).run(student.id);
+
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    const deliveryTarget =
+      delivery_channel === 'email'
+        ? student.email
+        : delivery_channel === 'mobile'
+          ? `+91-${student.mobile}`
+          : `${student.email} & +91-${student.mobile}`;
+
+    if (mode === 'one_time_link') {
+      const rawToken = generateResetToken();
+      const tokenHash = sha256Hex(rawToken);
+      db.prepare(
+        `INSERT INTO password_reset_tokens (student_id, token_hash, reset_type, delivery_channel, initiated_by, initiated_by_name, initiated_by_email, expires_at)
+         VALUES (?, ?, 'one_time_link', ?, ?, ?, ?, ?)`
+      ).run(student.id, tokenHash, delivery_channel, req.user.id, req.user.full_name, req.user.email, expiresAt);
+
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const resetLink = `${origin}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+      recordAudit(
+        student.id,
+        'password_reset_link',
+        req.user,
+        `One-time password reset link generated (expires in 30 min) and queued for ${deliveryTarget}.${reason ? ` Note: ${reason}` : ''}`,
+        delivery_channel
+      );
+      pushNotification(
+        student.id,
+        'Password Reset Initiated by HOD',
+        `A one-time password reset link was initiated by ${req.user.full_name} (${req.user.email}) and dispatched to ${deliveryTarget}. It expires in 30 minutes and can only be used once.`
+      );
+
+      return res.json({
+        success: true,
+        mode,
+        delivery_channel,
+        delivery_target: deliveryTarget,
+        expires_at: expiresAt,
+        simulated_delivery: true,
+        reset_link_preview: resetLink,
+        message: `One-time reset link issued for ${student.full_name} (${student.prn}).`,
+      });
+    }
+
+    // Temporary password mode (never stored in plaintext!)
+    const tempPassword = generateTemporaryPassword();
+    const hashRef = sha256Hex(generateResetToken());
+    db.prepare(
+      `UPDATE users
+       SET password_hash = ?, must_change_password = 1, token_version = token_version + 1, last_password_change_at = datetime('now')
+       WHERE id = ?`
+    ).run(hashPassword(tempPassword), student.id);
+
+    db.prepare(
+      `INSERT INTO password_reset_tokens (student_id, token_hash, reset_type, delivery_channel, initiated_by, initiated_by_name, initiated_by_email, expires_at, used_at)
+       VALUES (?, ?, 'temporary_password', ?, ?, ?, ?, ?, datetime('now'))`
+    ).run(student.id, hashRef, delivery_channel, req.user.id, req.user.full_name, req.user.email, expiresAt);
+
+    recordAudit(
+      student.id,
+      'temporary_password_issued',
+      req.user,
+      `Temporary password issued (scrypt-hashed; not stored in plaintext). Forced password change enabled and prior sessions revoked. Dispatched to ${deliveryTarget}.${reason ? ` Note: ${reason}` : ''}`,
+      delivery_channel
+    );
+    pushNotification(
+      student.id,
+      'Temporary Password Issued by HOD',
+      `Your password was reset by ${req.user.full_name} (${req.user.email}). Existing sessions were revoked and you must set a new password upon next sign-in.`
+    );
+
+    return res.json({
+      success: true,
+      mode,
+      delivery_channel,
+      delivery_target: deliveryTarget,
+      simulated_delivery: true,
+      temporary_password_once: tempPassword,
+      message: `Temporary password issued for ${student.full_name}. Student will be forced to create a new password on next login.`,
+    });
+  }
+);
+
+app.post(
+  '/api/admin/accounts/:id/force-password-change',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const student = getUserById(Number(req.params.id));
+    if (!student || student.role !== 'student') return res.status(404).json({ error: 'Student account not found.' });
+    db.prepare('UPDATE users SET must_change_password = 1 WHERE id = ?').run(student.id);
+    recordAudit(student.id, 'force_password_change', req.user, 'Forced password change on next login enabled.');
+    pushNotification(
+      student.id,
+      'Password Change Required',
+      `The HOD (${req.user.full_name}) requires you to update your EventSphere password on your next login.`
+    );
+    res.json({ success: true });
+  }
+);
+
+app.post(
+  '/api/admin/accounts/:id/revoke-sessions',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const student = getUserById(Number(req.params.id));
+    if (!student || student.role !== 'student') return res.status(404).json({ error: 'Student account not found.' });
+    db.prepare('UPDATE users SET token_version = token_version + 1 WHERE id = ?').run(student.id);
+    db.prepare(
+      "UPDATE password_reset_tokens SET invalidated_at = datetime('now') WHERE student_id = ? AND used_at IS NULL AND invalidated_at IS NULL"
+    ).run(student.id);
+    recordAudit(student.id, 'revoke_sessions', req.user, 'All active sessions and open reset tokens revoked immediately.');
+    pushNotification(
+      student.id,
+      'Active Sessions Revoked',
+      `All active EventSphere sessions for your account were signed out by ${req.user.full_name}.`
+    );
+    res.json({ success: true });
+  }
+);
+
+app.patch(
+  '/api/admin/accounts/:id/status',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const { activation_status } = req.body || {};
+    if (!['active', 'deactivated'].includes(activation_status)) {
+      return res.status(400).json({ error: 'Status must be active or deactivated.' });
+    }
+    const student = getUserById(Number(req.params.id));
+    if (!student || student.role !== 'student') return res.status(404).json({ error: 'Student account not found.' });
+    const isActive = activation_status === 'active' ? 1 : 0;
+    db.prepare(
+      `UPDATE users SET is_active = ?, activation_status = ?, token_version = token_version + ? WHERE id = ?`
+    ).run(isActive, activation_status, isActive ? 0 : 1, student.id);
+
+    recordAudit(
+      student.id,
+      isActive ? 'reactivate_account' : 'deactivate_account',
+      req.user,
+      isActive ? 'Student account reactivated.' : 'Student account deactivated and all active sessions revoked.'
+    );
+    pushNotification(
+      student.id,
+      isActive ? 'Account Reactivated' : 'Account Deactivated',
+      isActive
+        ? `Your EventSphere account has been reactivated by ${req.user.full_name}.`
+        : `Your EventSphere account has been deactivated by ${req.user.full_name}. Contact ${req.user.email} for assistance.`
+    );
+    res.json({ success: true, user: formatUser(getUserById(student.id)) });
+  }
+);
+
+app.post(
+  '/api/admin/accounts/:id/reset-activation',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const student = getUserById(Number(req.params.id));
+    if (!student || student.role !== 'student') return res.status(404).json({ error: 'Student account not found.' });
+
+    const rawToken = generateResetToken();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(
+      "UPDATE password_reset_tokens SET invalidated_at = datetime('now') WHERE student_id = ? AND used_at IS NULL AND invalidated_at IS NULL"
+    ).run(student.id);
+    db.prepare(
+      `UPDATE users SET activation_status = 'pending_activation', is_active = 1, must_change_password = 1, token_version = token_version + 1 WHERE id = ?`
+    ).run(student.id);
+    db.prepare(
+      `INSERT INTO password_reset_tokens (student_id, token_hash, reset_type, delivery_channel, initiated_by, initiated_by_name, initiated_by_email, expires_at)
+       VALUES (?, ?, 'one_time_link', 'email', ?, ?, ?, ?)`
+    ).run(student.id, sha256Hex(rawToken), req.user.id, req.user.full_name, req.user.email, expiresAt);
+
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const activationLink = `${origin}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+    recordAudit(
+      student.id,
+      'reset_activation',
+      req.user,
+      'First-time account activation reset. Fresh 24-hour activation/password link issued.',
+      'email'
+    );
+    pushNotification(
+      student.id,
+      'First-Time Activation Reset',
+      `Your account activation was reset by ${req.user.full_name}. Please use the activation link sent to ${student.email} to set a fresh password.`
+    );
+    res.json({ success: true, activation_link_preview: activationLink, expires_at: expiresAt, simulated_delivery: true });
+  }
+);
+
+app.post(
+  '/api/admin/accounts/:id/mobile-otp/request',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const newMobile = String(req.body?.new_mobile || '').trim();
+    if (!/^\d{10}$/.test(newMobile)) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
+    }
+    const student = getUserById(Number(req.params.id));
+    if (!student || student.role !== 'student') return res.status(404).json({ error: 'Student account not found.' });
+
+    const otp = generateOtpCode();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const result = db
+      .prepare(
+        `INSERT INTO mobile_otp_verifications (student_id, new_mobile, otp_hash, requested_by, expires_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(student.id, newMobile, sha256Hex(otp), req.user.id, expiresAt);
+
+    recordAudit(
+      student.id,
+      'mobile_otp_requested',
+      req.user,
+      `OTP requested to update verified mobile number to +91-XXXXXX${newMobile.slice(-4)}.`,
+      'mobile'
+    );
+
+    res.json({
+      success: true,
+      verification_id: Number(result.lastInsertRowid),
+      expires_at: expiresAt,
+      simulated_sms: true,
+      otp_preview: otp,
+      message: `6-digit OTP sent to +91-${newMobile} (simulated SMS preview enabled because no SMS gateway key is configured).`,
+    });
+  }
+);
+
+app.post(
+  '/api/admin/accounts/:id/mobile-otp/verify',
+  requireAuth,
+  requireHodSuperAdmin,
+  requireHodReauth,
+  (req, res) => {
+    const verificationId = Number(req.body?.verification_id);
+    const otp = String(req.body?.otp || '').trim();
+    const student = getUserById(Number(req.params.id));
+    if (!student || student.role !== 'student') return res.status(404).json({ error: 'Student account not found.' });
+
+    const row = db
+      .prepare('SELECT * FROM mobile_otp_verifications WHERE id = ? AND student_id = ?')
+      .get(verificationId, student.id);
+    if (!row || row.verified_at) {
+      return res.status(400).json({ error: 'Invalid or already-used OTP verification request.' });
+    }
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      return res.status(410).json({ error: 'OTP has expired. Please request a fresh OTP.' });
+    }
+    if (row.attempts >= 5) {
+      return res.status(429).json({ error: 'Too many invalid OTP attempts. Request a fresh OTP.' });
+    }
+    if (sha256Hex(otp) !== row.otp_hash) {
+      db.prepare('UPDATE mobile_otp_verifications SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+      return res.status(400).json({ error: 'Incorrect OTP code. Please try again.' });
+    }
+
+    db.prepare("UPDATE mobile_otp_verifications SET verified_at = datetime('now') WHERE id = ?").run(row.id);
+    db.prepare('UPDATE users SET mobile = ?, mobile_verified = 1 WHERE id = ?').run(row.new_mobile, student.id);
+
+    recordAudit(
+      student.id,
+      'mobile_updated',
+      req.user,
+      `Verified mobile number updated via fresh OTP to +91-XXXXXX${row.new_mobile.slice(-4)}.`,
+      'mobile'
+    );
+    pushNotification(
+      student.id,
+      'Verified Mobile Number Updated',
+      `Your verified mobile number on EventSphere was updated via OTP by ${req.user.full_name} to +91-XXXXXX${row.new_mobile.slice(-4)}.`
+    );
+
+    res.json({ success: true, user: formatUser(getUserById(student.id)) });
+  }
+);
+
+app.get('/api/admin/audit-logs', requireAuth, requireHodSuperAdmin, (_req, res) => {
+  const logs = db
+    .prepare(
+      `SELECT l.*, u.full_name as student_name, u.prn as student_prn
+       FROM account_audit_logs l
+       LEFT JOIN users u ON u.id = l.student_id
+       ORDER BY l.created_at DESC
+       LIMIT 100`
+    )
+    .all();
+  res.json({ logs });
 });
 
 // ========================
@@ -1467,6 +2145,531 @@ app.get('/api/admin/reports', requireAuth, requireRole('admin'), (req, res) => {
   }
 
   res.json({ summary, rows });
+});
+
+// ========================
+// CERTIFICATE DESIGN STUDIO (HOD + AUTHORIZED COORDINATORS)
+// ========================
+const SAMPLE_STUDENT_MAP = {
+  STUDENT_NAME: 'Prasad Thorat',
+  PRN_NUMBER: 'SU25IBCSE025',
+  DEPARTMENT: 'Department of Integrated B.Tech',
+  BRANCH: 'Computer Science and Engineering (CSE)',
+  PROGRAMME: 'Integrated B.Tech',
+  EVENT_NAME: 'AI & ML Workshop 2027',
+  EVENT_DATE: '2027-02-05',
+  CERTIFICATE_ID: 'SU-IBTECH-2027-SAMPLE-001',
+  ISSUE_DATE: new Date().toISOString().slice(0, 10),
+  UNIVERSITY_NAME: 'Sanjivani University',
+};
+
+function requireStudioAccess(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Authentication required.' });
+  if (req.user.role === 'admin' || req.user.role === 'coordinator') return next();
+  const c = db.prepare('SELECT COUNT(*) as c FROM event_coordinators WHERE user_id = ?').get(req.user.id).c;
+  if (c > 0) return next();
+  return res.status(403).json({ error: 'Only HOD / Admins or authorized Event Coordinators can access Certificate Design Studio.' });
+}
+
+function recordCertAudit({ certificateId = null, templateId = null, eventId = null, studentId = null, action, actor, details = '' }) {
+  db.prepare(
+    `INSERT INTO certificate_audit_logs (certificate_id, template_id, event_id, student_id, action, actor_id, actor_name, actor_email, details)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(certificateId, templateId, eventId, studentId, action, actor?.id ?? null, actor?.full_name || 'Admin', actor?.email || '', details);
+}
+
+function buildStudentDataMap({ student, event, certificateCode }) {
+  return {
+    STUDENT_NAME: student.full_name,
+    PRN_NUMBER: student.prn,
+    DEPARTMENT: 'Department of Integrated B.Tech',
+    BRANCH: student.branch_name || student.branch_code || 'Integrated B.Tech',
+    PROGRAMME: student.programme || 'Integrated B.Tech',
+    EVENT_NAME: event.title,
+    EVENT_DATE: event.event_date,
+    CERTIFICATE_ID: certificateCode,
+    ISSUE_DATE: new Date().toISOString().slice(0, 10),
+    UNIVERSITY_NAME: 'Sanjivani University',
+  };
+}
+
+function parseTemplateRow(row) {
+  if (!row) return null;
+  let elements = [];
+  try {
+    elements = JSON.parse(row.elements_json || '[]');
+  } catch {
+    elements = [];
+  }
+  return { ...row, elements };
+}
+
+function getTemplateForEvent(eventId) {
+  const exact = db
+    .prepare("SELECT * FROM certificate_templates WHERE event_id = ? AND status != 'archived' ORDER BY updated_at DESC LIMIT 1")
+    .get(Number(eventId));
+  return exact || null;
+}
+
+app.get('/api/studio/templates', requireAuth, requireStudioAccess, (req, res) => {
+  const isAdmin = req.user.role === 'admin';
+  const rows = db
+    .prepare(
+      `SELECT t.*, e.title as event_title, e.category as event_category, e.event_date,
+              u.full_name as updated_by_name,
+              (SELECT COUNT(*) FROM certificates c WHERE c.template_id = t.id) as generated_count
+       FROM certificate_templates t
+       LEFT JOIN events e ON e.id = t.event_id
+       LEFT JOIN users u ON u.id = t.updated_by
+       ORDER BY CASE t.status WHEN 'active' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END, t.updated_at DESC`
+    )
+    .all();
+
+  const visible = isAdmin
+    ? rows
+    : rows.filter((t) => !t.event_id || isCoordinatorForEvent(req.user.id, t.event_id));
+
+  res.json({ templates: visible.map(parseTemplateRow) });
+});
+
+app.get('/api/studio/templates/:id', requireAuth, requireStudioAccess, (req, res) => {
+  const row = db
+    .prepare(
+      `SELECT t.*, e.title as event_title,
+              (SELECT COUNT(*) FROM certificates c WHERE c.template_id = t.id) as generated_count
+       FROM certificate_templates t LEFT JOIN events e ON e.id = t.event_id WHERE t.id = ?`
+    )
+    .get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Template not found.' });
+  res.json({ template: parseTemplateRow(row) });
+});
+
+app.post('/api/studio/assets', requireAuth, requireStudioAccess, uploadStudioAsset.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Please upload a PNG, JPG, WebP, or PDF file.' });
+  const url = `/api/files/studio_assets/${req.file.filename}`;
+  res.status(201).json({ url, filename: req.file.originalname, mimetype: req.file.mimetype });
+});
+
+app.post('/api/studio/templates', requireAuth, requireStudioAccess, (req, res) => {
+  const b = req.body || {};
+  if (!b.name?.trim()) return res.status(400).json({ error: 'Template name is required.' });
+  const orientation = b.orientation === 'portrait' ? 'portrait' : 'landscape';
+  const pageSize = b.page_size === 'CUSTOM' ? 'CUSTOM' : 'A4';
+  const widthMm = pageSize === 'A4' ? (orientation === 'portrait' ? 210 : 297) : Math.max(100, Number(b.width_mm) || 297);
+  const heightMm = pageSize === 'A4' ? (orientation === 'portrait' ? 297 : 210) : Math.max(100, Number(b.height_mm) || 210);
+  const eventId = b.event_id ? Number(b.event_id) : null;
+
+  if (eventId && req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    return res.status(403).json({ error: 'You are not authorized to bind templates to this event.' });
+  }
+
+  const r = db
+    .prepare(
+      `INSERT INTO certificate_templates (
+        name, description, event_id, orientation, page_size, width_mm, height_mm,
+        background_url, background_color, border_style, border_color, accent_color,
+        elements_json, version, status, created_by, updated_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+    )
+    .run(
+      b.name.trim(),
+      (b.description || '').trim(),
+      eventId,
+      orientation,
+      pageSize,
+      widthMm,
+      heightMm,
+      b.background_url || null,
+      b.background_color || '#FFFFFF',
+      b.border_style || 'double-navy',
+      b.border_color || '#1B365D',
+      b.accent_color || '#D97706',
+      JSON.stringify(Array.isArray(b.elements) ? b.elements : []),
+      ['draft', 'active', 'archived'].includes(b.status) ? b.status : 'draft',
+      req.user.id,
+      req.user.id
+    );
+
+  const created = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(Number(r.lastInsertRowid));
+  recordCertAudit({
+    templateId: created.id,
+    eventId,
+    action: 'template_created',
+    actor: req.user,
+    details: `Created template "${created.name}" (${orientation}, ${pageSize}).`,
+  });
+  res.status(201).json({ template: parseTemplateRow(created) });
+});
+
+app.patch('/api/studio/templates/:id', requireAuth, requireStudioAccess, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Template not found.' });
+  const b = req.body || {};
+
+  const orientation = b.orientation === 'portrait' ? 'portrait' : b.orientation === 'landscape' ? 'landscape' : existing.orientation;
+  const pageSize = b.page_size === 'CUSTOM' ? 'CUSTOM' : b.page_size === 'A4' ? 'A4' : existing.page_size;
+  const widthMm = pageSize === 'A4' ? (orientation === 'portrait' ? 210 : 297) : Math.max(100, Number(b.width_mm) || existing.width_mm);
+  const heightMm = pageSize === 'A4' ? (orientation === 'portrait' ? 297 : 210) : Math.max(100, Number(b.height_mm) || existing.height_mm);
+  const eventId = b.event_id === null || b.event_id === '' ? null : b.event_id !== undefined ? Number(b.event_id) : existing.event_id;
+
+  db.prepare(
+    `UPDATE certificate_templates SET
+      name = ?, description = ?, event_id = ?, orientation = ?, page_size = ?, width_mm = ?, height_mm = ?,
+      background_url = ?, background_color = ?, border_style = ?, border_color = ?, accent_color = ?,
+      elements_json = ?, status = ?, version = version + 1, updated_by = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    b.name?.trim() ?? existing.name,
+    b.description !== undefined ? b.description.trim() : existing.description,
+    eventId,
+    orientation,
+    pageSize,
+    widthMm,
+    heightMm,
+    b.background_url !== undefined ? (b.background_url || null) : existing.background_url,
+    b.background_color ?? existing.background_color,
+    b.border_style ?? existing.border_style,
+    b.border_color ?? existing.border_color,
+    b.accent_color ?? existing.accent_color,
+    Array.isArray(b.elements) ? JSON.stringify(b.elements) : existing.elements_json,
+    ['draft', 'active', 'archived'].includes(b.status) ? b.status : existing.status,
+    req.user.id,
+    id
+  );
+
+  const updated = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(id);
+  recordCertAudit({
+    templateId: id,
+    eventId: updated.event_id,
+    action: 'template_updated',
+    actor: req.user,
+    details: `Saved "${updated.name}" (v${updated.version}).`,
+  });
+  res.json({ template: parseTemplateRow(updated) });
+});
+
+app.post('/api/studio/templates/:id/duplicate', requireAuth, requireStudioAccess, (req, res) => {
+  const existing = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(Number(req.params.id));
+  if (!existing) return res.status(404).json({ error: 'Template not found.' });
+  const r = db
+    .prepare(
+      `INSERT INTO certificate_templates (
+        name, description, event_id, orientation, page_size, width_mm, height_mm,
+        background_url, background_color, border_style, border_color, accent_color,
+        elements_json, version, status, created_by, updated_by
+      ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'draft', ?, ?)`
+    )
+    .run(
+      `${existing.name} (Copy)`,
+      existing.description,
+      existing.orientation,
+      existing.page_size,
+      existing.width_mm,
+      existing.height_mm,
+      existing.background_url,
+      existing.background_color,
+      existing.border_style,
+      existing.border_color,
+      existing.accent_color,
+      existing.elements_json,
+      req.user.id,
+      req.user.id
+    );
+  const created = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(Number(r.lastInsertRowid));
+  recordCertAudit({
+    templateId: created.id,
+    action: 'template_duplicated',
+    actor: req.user,
+    details: `Duplicated from "${existing.name}".`,
+  });
+  res.status(201).json({ template: parseTemplateRow(created) });
+});
+
+app.post('/api/studio/templates/:id/assign', requireAuth, requireStudioAccess, (req, res) => {
+  const id = Number(req.params.id);
+  const eventId = req.body?.event_id ? Number(req.body.event_id) : null;
+  const tpl = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(id);
+  if (!tpl) return res.status(404).json({ error: 'Template not found.' });
+  if (eventId && req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    return res.status(403).json({ error: 'Not authorized to assign templates to this event.' });
+  }
+  if (eventId) {
+    // Unassign any previous active template pointing to this event so each event has one unambiguous template
+    db.prepare('UPDATE certificate_templates SET event_id = NULL WHERE event_id = ? AND id != ?').run(eventId, id);
+  }
+  db.prepare("UPDATE certificate_templates SET event_id = ?, status = 'active', updated_by = ?, updated_at = datetime('now') WHERE id = ?").run(
+    eventId,
+    req.user.id,
+    id
+  );
+  recordCertAudit({
+    templateId: id,
+    eventId,
+    action: 'template_assigned',
+    actor: req.user,
+    details: eventId ? `Assigned "${tpl.name}" to event #${eventId}.` : `Unassigned "${tpl.name}".`,
+  });
+  res.json({ success: true });
+});
+
+app.post('/api/studio/templates/:id/archive', requireAuth, requireStudioAccess, (req, res) => {
+  const id = Number(req.params.id);
+  const tpl = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(id);
+  if (!tpl) return res.status(404).json({ error: 'Template not found.' });
+  db.prepare("UPDATE certificate_templates SET status = 'archived', event_id = NULL, updated_by = ?, updated_at = datetime('now') WHERE id = ?").run(
+    req.user.id,
+    id
+  );
+  recordCertAudit({ templateId: id, action: 'template_archived', actor: req.user, details: `Archived "${tpl.name}".` });
+  res.json({ success: true });
+});
+
+app.delete('/api/studio/templates/:id', requireAuth, requireStudioAccess, (req, res) => {
+  const id = Number(req.params.id);
+  const used = db.prepare('SELECT COUNT(*) as c FROM certificates WHERE template_id = ?').get(id).c;
+  if (used > 0) {
+    return res.status(409).json({
+      error: `Cannot delete: ${used} issued certificate(s) reference this template. Archive it instead to preserve historical records.`,
+    });
+  }
+  db.prepare('DELETE FROM certificate_templates WHERE id = ?').run(id);
+  res.json({ success: true });
+});
+
+// Live real PDF preview (before issuing in bulk!)
+app.post('/api/studio/templates/:id/preview-pdf', requireAuth, requireStudioAccess, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const body = req.body || {};
+    let template = body.draft_template;
+    if (!template) {
+      const row = db.prepare('SELECT * FROM certificate_templates WHERE id = ?').get(id);
+      if (!row) return res.status(404).json({ error: 'Template not found.' });
+      template = parseTemplateRow(row);
+    }
+    const event = template.event_id ? db.prepare('SELECT * FROM events WHERE id = ?').get(Number(template.event_id)) : null;
+    const dataMap = {
+      ...SAMPLE_STUDENT_MAP,
+      ...(event ? { EVENT_NAME: event.title, EVENT_DATE: event.event_date } : {}),
+    };
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const pdfBytes = await generateCertificatePdfBytes({
+      template: { ...template, elements_json: JSON.stringify(template.elements || []) },
+      dataMap,
+      verifyUrl: `${origin}/verify-certificate?code=${encodeURIComponent(dataMap.CERTIFICATE_ID)}`,
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline; filename="Certificate_Preview.pdf"');
+    res.send(Buffer.from(pdfBytes));
+  } catch (err) {
+    console.error('Preview PDF error:', err);
+    res.status(500).json({ error: 'Failed to generate preview PDF: ' + err.message });
+  }
+});
+
+// Generate single personalized PDF for an approved/present student
+app.post('/api/studio/events/:eventId/generate-bulk', requireAuth, requireStudioAccess, async (req, res) => {
+  try {
+    const eventId = Number(req.params.eventId);
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+      return res.status(403).json({ error: 'Not authorized to generate certificates for this event.' });
+    }
+    const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+    if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+    const template = getTemplateForEvent(eventId);
+    if (!template) {
+      return res.status(400).json({
+        error: `No certificate template is assigned to "${event.title}". Please assign an event-specific template in Certificate Design Studio first.`,
+      });
+    }
+
+    // Strict validation: ONLY eligible & approved (attendance verified present OR certificate approved)
+    const eligible = db
+      .prepare(
+        `SELECT r.id as registration_id, r.student_id, u.full_name, u.prn, u.email, u.department, u.programme,
+                b.name as branch_name, b.code as branch_code, u.semester, u.academic_year,
+                cert.id as cert_id, cert.certificate_code, cert.status as cert_status, cert.generated_pdf_url, cert.generated_filename
+         FROM registrations r
+         JOIN users u ON u.id = r.student_id
+         LEFT JOIN branches b ON b.id = u.branch_id
+         LEFT JOIN certificates cert ON cert.event_id = r.event_id AND cert.student_id = r.student_id
+         WHERE r.event_id = ? AND r.status = 'registered' AND r.attendance_status = 'present'
+         ORDER BY u.full_name ASC`
+      )
+      .all(eventId);
+
+    if (eligible.length === 0) {
+      return res.status(400).json({ error: 'No verified Present / approved students found for this event.' });
+    }
+
+    const origin = `${req.protocol}://${req.get('host')}`;
+    const usedNames = new Set();
+    const results = [];
+    let successCount = 0;
+    let failureCount = 0;
+
+    for (const row of eligible) {
+      try {
+        let certId = row.cert_id;
+        let certCode = row.certificate_code;
+        if (!certId) {
+          certCode = generateCertCode(eventId, row.student_id);
+          const ins = db
+            .prepare(
+              `INSERT INTO certificates (certificate_code, event_id, student_id, registration_id, title, status, issue_note, issued_by, issued_at)
+               VALUES (?, ?, ?, ?, ?, 'approved', 'Auto-generated from event-specific Certificate Design Studio template.', ?, datetime('now'))`
+            )
+            .run(certCode, eventId, row.student_id, row.registration_id, `Certificate – ${event.title}`, req.user.id);
+          certId = Number(ins.lastInsertRowid);
+        }
+
+        const dataMap = buildStudentDataMap({ student: row, event, certificateCode: certCode });
+        const verifyUrl = `${origin}/verify-certificate?code=${encodeURIComponent(certCode)}`;
+        const pdfBytes = await generateCertificatePdfBytes({ template, dataMap, verifyUrl });
+        const filename = buildCertificateFilename(row.full_name, event.title, usedNames);
+        const pdfUrl = saveGeneratedPdf(filename, pdfBytes);
+
+        // Preserve exact template version & snapshot on the issued certificate
+        db.prepare(
+          `UPDATE certificates
+           SET status = 'approved',
+               template_id = ?,
+               template_version = ?,
+               template_snapshot_json = ?,
+               generated_pdf_url = ?,
+               generated_filename = ?,
+               issued_by = COALESCE(issued_by, ?),
+               issued_at = COALESCE(issued_at, datetime('now'))
+           WHERE id = ?`
+        ).run(template.id, template.version, JSON.stringify(parseTemplateRow(template)), pdfUrl, filename, req.user.id, certId);
+
+        recordCertAudit({
+          certificateId: certId,
+          templateId: template.id,
+          eventId,
+          studentId: row.student_id,
+          action: 'certificate_pdf_generated',
+          actor: req.user,
+          details: `Generated ${filename} (code ${certCode}, template v${template.version}).`,
+        });
+
+        successCount++;
+        results.push({ student_name: row.full_name, prn: row.prn, certificate_code: certCode, filename, pdf_url: pdfUrl, status: 'success' });
+      } catch (err) {
+        failureCount++;
+        results.push({ student_name: row.full_name, prn: row.prn, error: err.message, status: 'failed' });
+      }
+    }
+
+    res.json({
+      success: true,
+      event_title: event.title,
+      template_name: template.name,
+      template_version: template.version,
+      total: eligible.length,
+      successCount,
+      failureCount,
+      results,
+      zip_url: `/api/studio/events/${eventId}/bulk-zip`,
+    });
+  } catch (err) {
+    console.error('Bulk generate error:', err);
+    res.status(500).json({ error: err.message || 'Bulk generation failed.' });
+  }
+});
+
+// Download ZIP package of all generated PDFs + CSV Certificate Index
+app.get('/api/studio/events/:eventId/bulk-zip', requireAuth, requireStudioAccess, async (req, res) => {
+  try {
+    const eventId = Number(req.params.eventId);
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+      return res.status(403).json({ error: 'Not authorized.' });
+    }
+    const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+    if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+    const certs = db
+      .prepare(
+        `SELECT c.*, u.full_name, u.prn, u.email, b.code as branch_code, u.semester
+         FROM certificates c
+         JOIN users u ON u.id = c.student_id
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE c.event_id = ? AND c.status = 'approved' AND c.generated_filename IS NOT NULL`
+      )
+      .all(eventId);
+
+    if (certs.length === 0) {
+      return res.status(404).json({ error: 'No generated PDF certificates found for this event. Run Generate All Approved Certificates first.' });
+    }
+
+    const zip = new JSZip();
+    const indexLines = [
+      ['Certificate ID', 'Student Name', 'PRN', 'Email', 'Branch', 'Semester', 'Filename', 'Template Version', 'Issued At'].map(csvEscape).join(','),
+    ];
+
+    for (const c of certs) {
+      const pdfPath = safeUploadPath('generated_pdfs', c.generated_filename);
+      if (pdfPath && fs.existsSync(pdfPath)) {
+        zip.file(c.generated_filename, fs.readFileSync(pdfPath));
+      }
+      indexLines.push(
+        [c.certificate_code, c.full_name, c.prn, c.email, c.branch_code, `Sem ${c.semester}`, c.generated_filename, `v${c.template_version || 1}`, c.issued_at || '']
+          .map(csvEscape)
+          .join(',')
+      );
+    }
+
+    zip.file('Certificate_Index.csv', indexLines.join('\r\n'));
+    const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    const zipName = `${event.title.replace(/[^a-zA-Z0-9]+/g, '_')}_Certificates.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipName}"`);
+    res.send(buffer);
+  } catch (err) {
+    console.error('Bulk ZIP error:', err);
+    res.status(500).json({ error: 'Failed to package certificates ZIP.' });
+  }
+});
+
+app.post('/api/studio/certificates/:certId/revoke', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.certId);
+  const reason = String(req.body?.reason || 'Revoked by HOD administrator.').trim();
+  const cert = db.prepare('SELECT * FROM certificates WHERE id = ?').get(id);
+  if (!cert) return res.status(404).json({ error: 'Certificate not found.' });
+  db.prepare(
+    "UPDATE certificates SET status = 'rejected', revoked_at = datetime('now'), revoked_reason = ? WHERE id = ?"
+  ).run(reason, id);
+  recordCertAudit({
+    certificateId: id,
+    templateId: cert.template_id,
+    eventId: cert.event_id,
+    studentId: cert.student_id,
+    action: 'certificate_revoked',
+    actor: req.user,
+    details: `Revoked ${cert.certificate_code}. Reason: ${reason}`,
+  });
+  pushNotification(
+    cert.student_id,
+    'Certificate Revoked',
+    `Your certificate ${cert.certificate_code} was revoked by ${req.user.full_name}. Reason: ${reason}`
+  );
+  res.json({ success: true });
+});
+
+app.get('/api/studio/audit-logs', requireAuth, requireStudioAccess, (_req, res) => {
+  const logs = db
+    .prepare(
+      `SELECT l.*, e.title as event_title, t.name as template_name
+       FROM certificate_audit_logs l
+       LEFT JOIN events e ON e.id = l.event_id
+       LEFT JOIN certificate_templates t ON t.id = l.template_id
+       ORDER BY l.created_at DESC
+       LIMIT 100`
+    )
+    .all();
+  res.json({ logs });
 });
 
 // Serve production frontend build if present

@@ -8,7 +8,7 @@ const DEMO_ACCOUNTS = [
   {
     roleLabel: 'Faculty Admin (HOD)',
     email: 'hodibtech@sanjivani.edu.in',
-    pass: 'Admin@2026',
+    pass: '8010989708',
     icon: <Shield className="w-4 h-4 text-[#1B365D]" />,
   },
   {
@@ -45,7 +45,8 @@ export const LoginPage: React.FC = () => {
     setSubmitting(true);
     try {
       const user = await login(identifier.trim(), password);
-      if (user.role === 'admin') navigate('/admin');
+      if (user.must_change_password) navigate('/change-password');
+      else if (user.role === 'admin') navigate('/admin');
       else if (user.role === 'coordinator') navigate('/coordinator');
       else navigate('/student');
     } catch (err: any) {

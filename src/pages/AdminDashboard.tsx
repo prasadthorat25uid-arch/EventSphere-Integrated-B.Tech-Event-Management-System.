@@ -10,6 +10,8 @@ import {
   FileSpreadsheet,
   QrCode,
   Trash2,
+  KeyRound,
+  Sparkles,
 } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../context/AuthContext';
@@ -18,8 +20,10 @@ import { StatusBadge, ToastContainer, type ToastMessage } from '../components/Ui
 import { AnalyticsPanel } from './admin/AnalyticsPanel';
 import { EventsPanel, ClubsAndBranchesPanel } from './admin/EventsAndClubsPanels';
 import { PhotosApprovalPanel, CertificatesPanel, ReportsPanel } from './admin/CertificatesPhotosReports';
+import { AccountManagementPanel } from './admin/AccountManagementPanel';
+import { CertificateDesignStudio } from './admin/CertificateDesignStudio';
 
-type AdminTab = 'analytics' | 'events' | 'registrations' | 'photos' | 'certificates' | 'clubs' | 'reports';
+type AdminTab = 'analytics' | 'accounts' | 'studio' | 'events' | 'registrations' | 'photos' | 'certificates' | 'clubs' | 'reports';
 
 export const AdminDashboard: React.FC = () => {
   const { meta, user, refreshMeta } = useAuth();
@@ -90,14 +94,20 @@ export const AdminDashboard: React.FC = () => {
     await loadAll();
   };
 
+  const isHodSuperAdmin = user?.email?.toLowerCase() === 'hodibtech@sanjivani.edu.in';
+
   const navTabs: { key: AdminTab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { key: 'analytics', label: 'Analytics', icon: <BarChart3 className="w-4 h-4" /> },
+    ...(isHodSuperAdmin
+      ? [{ key: 'accounts' as AdminTab, label: 'Accounts', icon: <KeyRound className="w-4 h-4" /> }]
+      : []),
+    { key: 'studio', label: 'Cert Studio', icon: <Sparkles className="w-4 h-4" /> },
     { key: 'events', label: 'Events', icon: <CalendarDays className="w-4 h-4" />, badge: events.length },
-    { key: 'registrations', label: 'Students & Regs', icon: <Users className="w-4 h-4" /> },
+    { key: 'registrations', label: 'Registrations', icon: <Users className="w-4 h-4" /> },
     { key: 'photos', label: 'Photos', icon: <ImageIcon className="w-4 h-4" />, badge: analytics?.kpis?.pendingPhotos || undefined },
     { key: 'certificates', label: 'Certificates', icon: <Award className="w-4 h-4" />, badge: analytics?.kpis?.pendingCertificates || undefined },
     { key: 'clubs', label: 'Clubs & Branches', icon: <Building2 className="w-4 h-4" /> },
-    { key: 'reports', label: 'Reports & CSV', icon: <FileSpreadsheet className="w-4 h-4" /> },
+    { key: 'reports', label: 'Reports', icon: <FileSpreadsheet className="w-4 h-4" /> },
   ];
 
   const filteredRegs = registrations.filter(
@@ -138,7 +148,7 @@ export const AdminDashboard: React.FC = () => {
             <button
               key={t.key}
               onClick={() => setTab(t.key)}
-              className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs lg:text-[13px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
                 tab === t.key
                   ? 'border-[#1B365D] text-[#1B365D]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -161,6 +171,14 @@ export const AdminDashboard: React.FC = () => {
       ) : (
         <>
           {tab === 'analytics' && <AnalyticsPanel analytics={analytics} onJump={(k) => setTab(k as AdminTab)} />}
+
+          {tab === 'accounts' && isHodSuperAdmin && (
+            <AccountManagementPanel branches={branches} toast={toast} />
+          )}
+
+          {tab === 'studio' && (
+            <CertificateDesignStudio events={events} onRefreshEvents={loadAll} toast={toast} />
+          )}
 
           {tab === 'events' && (
             <EventsPanel

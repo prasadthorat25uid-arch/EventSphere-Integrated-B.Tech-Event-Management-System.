@@ -7,7 +7,7 @@ import multer from 'multer';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const UPLOADS_DIR = path.join(__dirname, 'uploads');
 
-const SUBDIRS = ['profiles', 'photos', 'certificates', 'templates'];
+const SUBDIRS = ['profiles', 'photos', 'certificates', 'templates', 'studio_assets', 'generated_pdfs'];
 for (const sub of SUBDIRS) {
   fs.mkdirSync(path.join(UPLOADS_DIR, sub), { recursive: true });
 }
@@ -49,6 +49,7 @@ export const uploadProfilePhoto = makeUploader('profiles', IMAGE_MIME_MAP, 3 * 1
 export const uploadParticipationPhoto = makeUploader('photos', IMAGE_MIME_MAP, 5 * 1024 * 1024);
 export const uploadCertificateFile = makeUploader('certificates', CERT_MIME_MAP, 8 * 1024 * 1024);
 export const uploadTemplateFile = makeUploader('templates', CERT_MIME_MAP, 8 * 1024 * 1024);
+export const uploadStudioAsset = makeUploader('studio_assets', CERT_MIME_MAP, 10 * 1024 * 1024);
 
 export function safeUploadPath(subdir, filename) {
   if (!SUBDIRS.includes(subdir)) return null;

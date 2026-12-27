@@ -147,12 +147,322 @@ export function initDatabase() {
       requested_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(event_id, student_id)
     );
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      reset_type TEXT NOT NULL CHECK(reset_type IN ('one_time_link', 'temporary_password')),
+      delivery_channel TEXT NOT NULL CHECK(delivery_channel IN ('email', 'mobile', 'both')) DEFAULT 'email',
+      initiated_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      initiated_by_name TEXT NOT NULL,
+      initiated_by_email TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      invalidated_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS account_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      action TEXT NOT NULL,
+      delivery_channel TEXT,
+      initiated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      initiated_by_name TEXT NOT NULL,
+      initiated_by_email TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS student_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type TEXT NOT NULL DEFAULT 'security',
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS mobile_otp_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      new_mobile TEXT NOT NULL,
+      otp_hash TEXT NOT NULL,
+      requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      verified_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS certificate_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      orientation TEXT NOT NULL CHECK(orientation IN ('landscape', 'portrait')) DEFAULT 'landscape',
+      page_size TEXT NOT NULL CHECK(page_size IN ('A4', 'CUSTOM')) DEFAULT 'A4',
+      width_mm REAL NOT NULL DEFAULT 297,
+      height_mm REAL NOT NULL DEFAULT 210,
+      background_url TEXT,
+      background_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      border_style TEXT NOT NULL DEFAULT 'double-navy',
+      border_color TEXT NOT NULL DEFAULT '#1B365D',
+      accent_color TEXT NOT NULL DEFAULT '#D97706',
+      elements_json TEXT NOT NULL DEFAULT '[]',
+      version INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL CHECK(status IN ('draft', 'active', 'archived')) DEFAULT 'active',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS certificate_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      certificate_id INTEGER REFERENCES certificates(id) ON DELETE SET NULL,
+      template_id INTEGER REFERENCES certificate_templates(id) ON DELETE SET NULL,
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      student_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      action TEXT NOT NULL,
+      actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      actor_name TEXT NOT NULL,
+      actor_email TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  // Safe idempotent migrations for existing SQLite databases
+  const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  const migrations = [
+    ['mobile_verified', 'ALTER TABLE users ADD COLUMN mobile_verified INTEGER NOT NULL DEFAULT 1'],
+    ['activation_status', "ALTER TABLE users ADD COLUMN activation_status TEXT NOT NULL DEFAULT 'active'"],
+    ['must_change_password', 'ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0'],
+    ['token_version', 'ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1'],
+    ['last_login_at', 'ALTER TABLE users ADD COLUMN last_login_at TEXT'],
+    ['last_password_change_at', 'ALTER TABLE users ADD COLUMN last_password_change_at TEXT'],
+  ];
+  for (const [col, sql] of migrations) {
+    if (!userCols.has(col)) db.exec(sql);
+  }
+  db.exec(`UPDATE users SET last_password_change_at = created_at WHERE last_password_change_at IS NULL`);
+  db.exec(`UPDATE users SET activation_status = CASE WHEN is_active = 1 THEN 'active' ELSE 'deactivated' END WHERE activation_status IS NULL OR activation_status = ''`);
+
+  const certCols = new Set(db.prepare('PRAGMA table_info(certificates)').all().map((c) => c.name));
+  const certMigrations = [
+    ['template_id', 'ALTER TABLE certificates ADD COLUMN template_id INTEGER REFERENCES certificate_templates(id) ON DELETE SET NULL'],
+    ['template_version', 'ALTER TABLE certificates ADD COLUMN template_version INTEGER'],
+    ['template_snapshot_json', 'ALTER TABLE certificates ADD COLUMN template_snapshot_json TEXT'],
+    ['generated_pdf_url', 'ALTER TABLE certificates ADD COLUMN generated_pdf_url TEXT'],
+    ['generated_filename', 'ALTER TABLE certificates ADD COLUMN generated_filename TEXT'],
+    ['revoked_at', 'ALTER TABLE certificates ADD COLUMN revoked_at TEXT'],
+    ['revoked_reason', 'ALTER TABLE certificates ADD COLUMN revoked_reason TEXT'],
+  ];
+  for (const [col, sql] of certMigrations) {
+    if (!certCols.has(col)) db.exec(sql);
+  }
+
+  // Indexes for audit / reset / studio lookups
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_pwd_reset_student ON password_reset_tokens(student_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_student ON account_audit_logs(student_id);
+    CREATE INDEX IF NOT EXISTS idx_notif_user ON student_notifications(user_id, is_read);
+    CREATE INDEX IF NOT EXISTS idx_mobile_otp_student ON mobile_otp_verifications(student_id);
+    CREATE INDEX IF NOT EXISTS idx_cert_tpl_event ON certificate_templates(event_id);
+    CREATE INDEX IF NOT EXISTS idx_cert_audit_event ON certificate_audit_logs(event_id);
   `);
 
   const branchCount = db.prepare('SELECT COUNT(*) as c FROM branches').get().c;
   if (branchCount === 0) {
     seedDatabase();
   }
+  const tplCount = db.prepare('SELECT COUNT(*) as c FROM certificate_templates').get().c;
+  if (tplCount === 0) {
+    seedCertificateTemplates();
+  }
+}
+
+export function buildDefaultElements({ title, body, borderColor = '#1B365D', accentColor = '#D97706', badgeText = '' }) {
+  return [
+    {
+      id: 'el-univ-logo',
+      type: 'image',
+      label: 'University Logo',
+      src: '/branding/sanjivani-university-logo.png',
+      x: 34, y: 6, w: 32, h: 12,
+    },
+    {
+      id: 'el-dept',
+      type: 'text',
+      label: 'Department Header',
+      content: 'COLLEGE OF ENGINEERING • {{DEPARTMENT}}',
+      x: 10, y: 19.5, w: 80, h: 5,
+      fontSize: 13, fontFamily: 'sans', fontWeight: 'bold',
+      color: borderColor, align: 'center',
+    },
+    ...(badgeText
+      ? [{
+          id: 'el-badge',
+          type: 'text',
+          label: 'Edition Ribbon',
+          content: badgeText,
+          x: 25, y: 24.5, w: 50, h: 4,
+          fontSize: 11, fontFamily: 'sans', fontWeight: 'bold',
+          color: accentColor, align: 'center',
+        }]
+      : []),
+    {
+      id: 'el-title',
+      type: 'text',
+      label: 'Certificate Title',
+      content: title,
+      x: 10, y: 30, w: 80, h: 9,
+      fontSize: 34, fontFamily: 'serif', fontWeight: 'bold',
+      color: borderColor, align: 'center',
+    },
+    {
+      id: 'el-subtitle',
+      type: 'text',
+      label: 'Presented To Label',
+      content: 'THIS CERTIFICATE IS PROUDLY PRESENTED TO',
+      x: 15, y: 40, w: 70, h: 4,
+      fontSize: 11, fontFamily: 'sans', fontWeight: 'bold',
+      color: '#64748B', align: 'center',
+    },
+    {
+      id: 'el-student-name',
+      type: 'text',
+      label: 'Student Name',
+      content: '{{STUDENT_NAME}}',
+      x: 10, y: 44.5, w: 80, h: 8.5,
+      fontSize: 30, fontFamily: 'serif', fontWeight: 'bold',
+      color: '#0F172A', align: 'center',
+    },
+    {
+      id: 'el-prn-branch',
+      type: 'text',
+      label: 'PRN & Branch Line',
+      content: 'PRN: {{PRN_NUMBER}}  •  {{PROGRAMME}} ({{BRANCH}})',
+      x: 10, y: 53.5, w: 80, h: 4.5,
+      fontSize: 12, fontFamily: 'sans', fontWeight: 'bold',
+      color: borderColor, align: 'center',
+    },
+    {
+      id: 'el-desc',
+      type: 'text',
+      label: 'Certificate Description',
+      content: body,
+      x: 12, y: 60, w: 76, h: 12,
+      fontSize: 13.5, fontFamily: 'sans', fontWeight: 'normal',
+      color: '#334155', align: 'center',
+    },
+    {
+      id: 'el-qr',
+      type: 'qr',
+      label: 'Verification QR Code',
+      x: 8, y: 74, w: 11.5, h: 17,
+    },
+    {
+      id: 'el-cert-meta',
+      type: 'text',
+      label: 'Certificate ID & Issue Date',
+      content: 'Certificate ID: {{CERTIFICATE_ID}}\nIssued On: {{ISSUE_DATE}}',
+      x: 20.5, y: 78.5, w: 30, h: 9,
+      fontSize: 10, fontFamily: 'mono', fontWeight: 'normal',
+      color: '#334155', align: 'left',
+    },
+    {
+      id: 'el-sig-line',
+      type: 'text',
+      label: 'Signatory Line',
+      content: '___________________________',
+      x: 60, y: 78, w: 32, h: 4,
+      fontSize: 12, fontFamily: 'sans', fontWeight: 'normal',
+      color: '#94A3B8', align: 'center',
+    },
+    {
+      id: 'el-signatory',
+      type: 'text',
+      label: 'Signatory Name & Designation',
+      content: 'Sachin Babulal Jadhav\nHOD – Integrated B.Tech, {{UNIVERSITY_NAME}}',
+      x: 56, y: 81.5, w: 38, h: 9,
+      fontSize: 11, fontFamily: 'sans', fontWeight: 'bold',
+      color: borderColor, align: 'center',
+    },
+  ];
+}
+
+function seedCertificateTemplates() {
+  const hod = db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
+  const hodId = hod?.id || null;
+  const findEventId = (pattern) =>
+    db.prepare('SELECT id FROM events WHERE title LIKE ? LIMIT 1').get(`%${pattern}%`)?.id || null;
+
+  const insertTpl = db.prepare(`
+    INSERT INTO certificate_templates (
+      name, description, event_id, orientation, page_size, width_mm, height_mm,
+      background_color, border_style, border_color, accent_color, elements_json, status, created_by, updated_by
+    ) VALUES (?, ?, ?, 'landscape', 'A4', 297, 210, ?, ?, ?, ?, ?, 'active', ?, ?)
+  `);
+
+  insertTpl.run(
+    'Official Technical Fest Design',
+    'Standard Sanjivani University College of Engineering formal certificate template for technical exhibitions and coding events.',
+    findEventId('TechExpo'),
+    '#FFFFFF', 'double-navy', '#1B365D', '#D97706',
+    JSON.stringify(buildDefaultElements({
+      title: 'Certificate of Participation',
+      badgeText: 'TECHNICAL EXCELLENCE EDITION',
+      body: 'for actively participating in {{EVENT_NAME}}, held on {{EVENT_DATE}} at {{UNIVERSITY_NAME}}. This recognition celebrates technical innovation and engineering spirit within {{DEPARTMENT}}.',
+      borderColor: '#1B365D', accentColor: '#D97706',
+    })),
+    hodId, hodId
+  );
+
+  insertTpl.run(
+    'AI & ML Workshop Certificate Design',
+    'Modern academic certificate crafted for Generative AI, Deep Learning, and LLM Engineering workshops.',
+    findEventId('Generative AI'),
+    '#F8FAFC', 'modern-accent', '#0F4C81', '#EA580C',
+    JSON.stringify(buildDefaultElements({
+      title: 'Certificate of Completion',
+      badgeText: 'AI & ML WORKSHOP SERIES',
+      body: 'for successfully completing the hands-on workshop on {{EVENT_NAME}}, conducted on {{EVENT_DATE}} by {{DEPARTMENT}}, {{UNIVERSITY_NAME}}.',
+      borderColor: '#0F4C81', accentColor: '#EA580C',
+    })),
+    hodId, hodId
+  );
+
+  insertTpl.run(
+    'SmartCampus Hackathon Design',
+    'High-impact innovation certificate designed for Integrated B.Tech hackathons and prototype sprints.',
+    findEventId('Hackathon'),
+    '#FFFBEB', 'corner-gold', '#1B365D', '#B45309',
+    JSON.stringify(buildDefaultElements({
+      title: 'Hackathon Merit Certificate',
+      badgeText: 'INNOVATION & BUILD SPRINT',
+      body: 'in recognition of dedication, creativity, and teamwork demonstrated during {{EVENT_NAME}} held on {{EVENT_DATE}} at {{UNIVERSITY_NAME}}.',
+      borderColor: '#1B365D', accentColor: '#B45309',
+    })),
+    hodId, hodId
+  );
+
+  insertTpl.run(
+    'Cybersecurity Defense & CTF Design',
+    'Dark-slate bordered security guild template tailored for Cybersecurity workshops and CTF arenas.',
+    findEventId('Cyber Defense'),
+    '#F8FAFC', 'solid-navy', '#0F172A', '#0284C7',
+    JSON.stringify(buildDefaultElements({
+      title: 'Certificate of Cyber Defense',
+      badgeText: 'CYBERSECURITY & CTF ARENA',
+      body: 'for demonstrating analytical rigor and defensive security skills in {{EVENT_NAME}}, organized by {{DEPARTMENT}}, {{UNIVERSITY_NAME}} on {{EVENT_DATE}}.',
+      borderColor: '#0F172A', accentColor: '#0284C7',
+    })),
+    hodId, hodId
+  );
 }
 
 export function generateQrToken(eventId, studentId) {
@@ -187,7 +497,7 @@ function seedDatabase() {
     VALUES (?, ?, ?, ?, 'College of Engineering', 'Integrated B.Tech', ?, ?, ?, ?, ?, ?)
   `);
 
-  const adminHash = hashPassword('Admin@2026');
+  const adminHash = hashPassword('8010989708');
   const coordHash = hashPassword('Coord@2026');
   const studentHash = hashPassword('Student@2026');
 

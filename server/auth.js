@@ -103,6 +103,55 @@ export function verifyToken(token) {
   }
 }
 
+export function signShortToken(payload, ttlSeconds = 600) {
+  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const now = Math.floor(Date.now() / 1000);
+  const body = base64UrlEncode(
+    JSON.stringify({
+      ...payload,
+      iat: now,
+      exp: now + ttlSeconds,
+    })
+  );
+  const data = `${header}.${body}`;
+  const sig = crypto
+    .createHmac('sha256', TOKEN_SECRET)
+    .update(data)
+    .digest('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  return `${data}.${sig}`;
+}
+
+export function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
+
+export function generateTemporaryPassword() {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%&*';
+  const all = upper + lower + digits + symbols;
+  const pick = (pool) => pool[crypto.randomInt(0, pool.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  for (let i = 0; i < 8; i++) chars.push(pick(all));
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
+export function generateResetToken() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+export function generateOtpCode() {
+  return String(crypto.randomInt(100000, 999999));
+}
+
 export function extractToken(req) {
   const header = req.headers.authorization || '';
   if (header.startsWith('Bearer ')) {

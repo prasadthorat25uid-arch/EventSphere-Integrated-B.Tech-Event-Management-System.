@@ -35,10 +35,27 @@ export interface User {
   designation: string;
   photo_url: string | null;
   is_active: boolean;
+  mobile_verified?: boolean;
+  activation_status?: 'active' | 'pending_activation' | 'deactivated';
+  must_change_password?: boolean;
+  last_login_at?: string | null;
+  last_password_change_at?: string | null;
+  reset_count?: number;
+  active_reset_links?: number;
   coordinated_events_count?: number;
   registrations_count?: number;
   certificates_count?: number;
   created_at?: string;
+}
+
+export interface SecurityNotification {
+  id: number;
+  user_id: number;
+  type: string;
+  title: string;
+  message: string;
+  is_read: number;
+  created_at: string;
 }
 
 export interface Registration {
@@ -156,6 +173,12 @@ export interface Certificate {
   certificate_template_url?: string | null;
   certificate_signatory_name?: string;
   certificate_signatory_title?: string;
+  generated_pdf_url?: string | null;
+  generated_filename?: string | null;
+  template_id?: number | null;
+  template_version?: number | null;
+  revoked_at?: string | null;
+  revoked_reason?: string | null;
   student_name?: string;
   prn?: string;
   department?: string;
@@ -164,6 +187,48 @@ export interface Certificate {
   academic_year?: string;
   branch_code?: string;
   branch_name?: string;
+}
+
+export interface StudioElement {
+  id: string;
+  type: 'text' | 'image' | 'qr';
+  label: string;
+  content?: string;
+  src?: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSize?: number;
+  fontFamily?: 'sans' | 'serif' | 'mono';
+  fontWeight?: 'normal' | 'bold';
+  color?: string;
+  align?: 'left' | 'center' | 'right';
+}
+
+export interface CertificateTemplate {
+  id: number;
+  name: string;
+  description: string;
+  event_id: number | null;
+  event_title?: string | null;
+  event_category?: string | null;
+  orientation: 'landscape' | 'portrait';
+  page_size: 'A4' | 'CUSTOM';
+  width_mm: number;
+  height_mm: number;
+  background_url: string | null;
+  background_color: string;
+  border_style: 'double-navy' | 'solid-navy' | 'corner-gold' | 'modern-accent' | 'none';
+  border_color: string;
+  accent_color: string;
+  elements: StudioElement[];
+  version: number;
+  status: 'draft' | 'active' | 'archived';
+  generated_count?: number;
+  updated_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface MetaData {
