@@ -90,16 +90,16 @@ export const AdminDashboard: React.FC<{ initialTab?: AdminTab }> = ({ initialTab
       const ev = await api<{ events: EventItem[] }>('/api/events?status=all');
       setEvents(ev.events);
       if (isAdmin) {
-        const [an, us, cl, br] = await Promise.all([
+        const [anRes, usRes, clRes, brRes] = await Promise.allSettled([
           api('/api/admin/analytics'),
           api<{ users: User[] }>('/api/admin/users'),
           api<{ clubs: Club[] }>('/api/admin/clubs'),
           api<{ branches: Branch[] }>('/api/admin/branches'),
         ]);
-        setAnalytics(an);
-        setUsers(us.users);
-        setClubs(cl.clubs);
-        setBranches(br.branches);
+        if (anRes.status === 'fulfilled') setAnalytics(anRes.value);
+        if (usRes.status === 'fulfilled') setUsers(usRes.value.users);
+        if (clRes.status === 'fulfilled') setClubs(clRes.value.clubs);
+        if (brRes.status === 'fulfilled') setBranches(brRes.value.branches);
       }
       await refreshMeta();
     } catch (e: any) {

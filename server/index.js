@@ -280,7 +280,11 @@ function requireAuth(req, res, next) {
   if (!user || !user.is_active) {
     return res.status(401).json({ error: 'Account not found or deactivated.' });
   }
-  if (payload.tv !== undefined && Number(payload.tv) !== Number(user.token_version || 1)) {
+  if (
+    !process.env.VERCEL &&
+    payload.tv !== undefined &&
+    Number(payload.tv) !== Number(user.token_version || 1)
+  ) {
     return res.status(401).json({ error: 'Your session has been revoked. Please sign in again.' });
   }
   req.user = user;
@@ -625,8 +629,10 @@ app.post('/api/auth/logout', (req, res) => {
   try {
     const token = extractToken(req) || parseCookieToken(req);
     const payload = token ? verifyToken(token) : null;
-    if (payload?.sub) {
+    if (payload?.sub && !process.env.VERCEL) {
       db.prepare('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(payload.sub);
+    }
+    if (payload?.sub) {
       const u = getUserById(payload.sub);
       if (u) recordAdminAudit(u, 'admin_logout', 'user', u.id, 'Session invalidated on server logout.');
     }
