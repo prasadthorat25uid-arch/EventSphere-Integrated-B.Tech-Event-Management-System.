@@ -216,14 +216,24 @@ export const ReportsPanel: React.FC<{
   branches: Branch[];
   categories: string[];
   academicYears: string[];
+  events?: EventItem[];
   toast: (t: 'success' | 'error' | 'info', m: string) => void;
-}> = ({ branches, categories, academicYears, toast }) => {
-  const [filters, setFilters] = useState({ branch: 'all', semester: 'all', academic_year: 'all', category: 'all' });
+}> = ({ branches, categories, academicYears, events = [], toast }) => {
+  const [filters, setFilters] = useState({
+    type: 'complete',
+    event_id: 'all',
+    branch: 'all',
+    category: 'all',
+    from: '',
+    to: '',
+  });
   const [report, setReport] = useState<{ summary: any; rows: any[] } | null>(null);
 
   const buildQuery = useCallback(() => {
     const q = new URLSearchParams();
-    Object.entries(filters).forEach(([k, v]) => { if (v !== 'all') q.set(k, v); });
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v && v !== 'all') q.set(k, v);
+    });
     return q.toString();
   }, [filters]);
 
@@ -233,14 +243,17 @@ export const ReportsPanel: React.FC<{
       .catch((e) => toast('error', e.message));
   }, [buildQuery, toast]);
 
-  const exportCsv = async () => {
+  const exportCsv = async (overrideType?: string) => {
     try {
-      const qs = buildQuery();
+      const q = new URLSearchParams(buildQuery());
+      const reportType = overrideType || filters.type;
+      q.set('type', reportType);
+      q.set('format', 'csv');
       await downloadAuthenticatedCsv(
-        `/api/admin/reports?${qs ? qs + '&' : ''}format=csv`,
-        'sanjivani-ibtech-eventsphere-report.csv'
+        `/api/admin/reports?${q.toString()}`,
+        `sanjivani-eventsphere-${reportType}-report.csv`
       );
-      toast('success', 'CSV report downloaded.');
+      toast('success', `${reportType.replace(/_/g, ' ')} CSV report downloaded.`);
     } catch (e: any) {
       toast('error', e.message);
     }
@@ -251,35 +264,60 @@ export const ReportsPanel: React.FC<{
       <div className="no-print su-card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-[#1B365D]">Department-Wise Participation Reports</h2>
-            <p className="text-xs text-slate-500">Filter by branch, semester, academic year, or event category and export CSV / Print PDF.</p>
+            <h2 className="text-lg font-bold text-[#1B365D]">Reports & Exports (Excel / CSV)</h2>
+            <p className="text-xs text-slate-500">Filter by event, date range, branch, or category and download any of the 5 live reports.</p>
           </div>
-          <div className="flex gap-2">
-            <button onClick={exportCsv} className="su-btn-primary text-xs">
-              <Download className="w-4 h-4" /> Export CSV
+          <div className="flex flex-wrap gap-2">
+            <button onClick={() => exportCsv()} className="su-btn-primary text-xs">
+              <Download className="w-4 h-4" /> Download Selected CSV
             </button>
             <button onClick={() => window.print()} className="su-btn-secondary text-xs">
               <Printer className="w-4 h-4" /> Print / PDF
             </button>
           </div>
         </div>
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+
+        {/* 5 One-Click Report Download Chips */}
+        <div className="flex flex-wrap gap-2">
+          {[
+            ['registration', 'Registration Report'],
+            ['attendance', 'Attendance Report'],
+            ['feedback', 'Feedback Report'],
+            ['certificate_delivery', 'Certificate Delivery Report'],
+            ['complete', 'Complete Event Report'],
+          ].map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => exportCsv(key)}
+              className="su-btn-secondary text-xs py-1.5"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" /> {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-3">
+          <select value={filters.type} onChange={(e) => setFilters({ ...filters, type: e.target.value })} className="su-input text-xs">
+            <option value="complete">Complete Event Report</option>
+            <option value="registration">Registration Report</option>
+            <option value="attendance">Attendance Report</option>
+            <option value="feedback">Feedback Report</option>
+            <option value="certificate_delivery">Certificate Delivery Report</option>
+          </select>
+          <select value={filters.event_id} onChange={(e) => setFilters({ ...filters, event_id: e.target.value })} className="su-input text-xs">
+            <option value="all">All Events</option>
+            {events.map((ev) => <option key={ev.id} value={ev.id}>{ev.title}</option>)}
+          </select>
           <select value={filters.branch} onChange={(e) => setFilters({ ...filters, branch: e.target.value })} className="su-input text-xs">
             <option value="all">All Branches</option>
-            {branches.map((b) => <option key={b.id} value={b.code}>{b.code} – {b.name}</option>)}
-          </select>
-          <select value={filters.semester} onChange={(e) => setFilters({ ...filters, semester: e.target.value })} className="su-input text-xs">
-            <option value="all">All Semesters</option>
-            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((s) => <option key={s} value={s}>Semester {s}</option>)}
-          </select>
-          <select value={filters.academic_year} onChange={(e) => setFilters({ ...filters, academic_year: e.target.value })} className="su-input text-xs">
-            <option value="all">All Academic Years</option>
-            {academicYears.map((y) => <option key={y} value={y}>{y}</option>)}
+            {branches.map((b) => <option key={b.id} value={b.code}>{b.code}</option>)}
           </select>
           <select value={filters.category} onChange={(e) => setFilters({ ...filters, category: e.target.value })} className="su-input text-xs">
-            <option value="all">All 12 Event Categories</option>
+            <option value="all">All Categories</option>
             {categories.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
+          <input type="date" value={filters.from} onChange={(e) => setFilters({ ...filters, from: e.target.value })} className="su-input text-xs" title="From Date" />
+          <input type="date" value={filters.to} onChange={(e) => setFilters({ ...filters, to: e.target.value })} className="su-input text-xs" title="To Date" />
         </div>
       </div>
 
@@ -291,7 +329,7 @@ export const ReportsPanel: React.FC<{
               <div className="border-l border-slate-200 pl-4">
                 <p className="text-xs font-bold tracking-wider text-[#1B365D]">{INSTITUTION.college}</p>
                 <p className="text-[11px] font-semibold text-[#D97706]">{INSTITUTION.department}</p>
-                <p className="text-xs text-slate-600">EventSphere Participation & Certification Report</p>
+                <p className="text-xs text-slate-600">EventSphere Live Report ({filters.type.replace(/_/g, ' ')})</p>
               </div>
             </div>
             <FileSpreadsheet className="w-6 h-6 text-[#1B365D] no-print" />
@@ -302,17 +340,17 @@ export const ReportsPanel: React.FC<{
               <p className="text-xl font-extrabold text-[#1B365D]">{report.summary.totalRecords}</p>
               <p className="text-[11px] text-slate-500">Registrations</p>
             </div>
-            <div className="rounded-lg bg-slate-50 p-3 border border-slate-200">
-              <p className="text-xl font-extrabold text-[#1B365D]">{report.summary.uniqueStudents}</p>
-              <p className="text-[11px] text-slate-500">Unique Students</p>
-            </div>
             <div className="rounded-lg bg-emerald-50 p-3 border border-emerald-200">
               <p className="text-xl font-extrabold text-emerald-700">{report.summary.presentCount}</p>
-              <p className="text-[11px] text-emerald-700">Verified Present</p>
+              <p className="text-[11px] text-emerald-700">Present ({report.summary.absentCount} absent)</p>
+            </div>
+            <div className="rounded-lg bg-indigo-50 p-3 border border-indigo-200">
+              <p className="text-xl font-extrabold text-indigo-700">{report.summary.feedbackCount}</p>
+              <p className="text-[11px] text-indigo-700">Feedback Entries</p>
             </div>
             <div className="rounded-lg bg-amber-50 p-3 border border-amber-200">
-              <p className="text-xl font-extrabold text-amber-700">{report.summary.certificatesApproved}</p>
-              <p className="text-[11px] text-amber-700">Certs Issued</p>
+              <p className="text-xl font-extrabold text-amber-700">{report.summary.certificatesDelivered}</p>
+              <p className="text-[11px] text-amber-700">Certs Delivered</p>
             </div>
           </div>
 
@@ -321,10 +359,11 @@ export const ReportsPanel: React.FC<{
               <thead className="bg-slate-50 font-bold uppercase text-slate-500 border-b border-slate-200">
                 <tr>
                   <th className="px-3 py-2.5">Student / PRN</th>
-                  <th className="px-3 py-2.5">Branch / Sem</th>
+                  <th className="px-3 py-2.5">Branch</th>
                   <th className="px-3 py-2.5">Event</th>
                   <th className="px-3 py-2.5">Date</th>
                   <th className="px-3 py-2.5">Attendance</th>
+                  <th className="px-3 py-2.5">Feedback</th>
                   <th className="px-3 py-2.5">Certificate</th>
                 </tr>
               </thead>
@@ -332,11 +371,12 @@ export const ReportsPanel: React.FC<{
                 {report.rows.map((r, idx) => (
                   <tr key={idx}>
                     <td className="px-3 py-2.5"><strong>{r.full_name}</strong><span className="block font-mono text-[11px] text-slate-500">{r.prn}</span></td>
-                    <td className="px-3 py-2.5">{r.branch_code} • Sem {r.semester}</td>
+                    <td className="px-3 py-2.5">{r.branch_code}</td>
                     <td className="px-3 py-2.5"><span className="font-medium">{r.event_title}</span><span className="block text-[10px] text-slate-500">{r.category}</span></td>
                     <td className="px-3 py-2.5">{r.event_date}</td>
                     <td className="px-3 py-2.5"><StatusBadge status={r.attendance_status} /></td>
-                    <td className="px-3 py-2.5"><StatusBadge status={r.certificate_status} /></td>
+                    <td className="px-3 py-2.5">{r.feedback_rating ? `${r.feedback_rating}/5 ★` : '—'}</td>
+                    <td className="px-3 py-2.5"><StatusBadge status={r.certificate_status === 'sent' ? 'approved' : r.certificate_status === 'failed' ? 'rejected' : 'pending'} label={r.certificate_status.replace(/_/g, ' ')} /></td>
                   </tr>
                 ))}
               </tbody>

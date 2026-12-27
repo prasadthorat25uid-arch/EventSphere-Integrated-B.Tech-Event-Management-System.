@@ -110,6 +110,19 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     }
   };
 
+  const quickStatus = async (ev: EventItem, nextStatus: 'published' | 'draft' | 'completed') => {
+    try {
+      await api(`/api/admin/events/${ev.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      toast('success', `Event "${ev.title}" marked ${nextStatus}.`);
+      await onRefresh();
+    } catch (err: any) {
+      toast('error', err.message);
+    }
+  };
+
   const deleteEvent = async (id: number) => {
     if (!window.confirm('Delete this event and all associated records?')) return;
     try {
@@ -235,6 +248,15 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
                 </td>
                 <td className="px-4 py-3"><StatusBadge status={ev.status} /></td>
                 <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">
+                  {ev.status === 'draft' && (
+                    <button onClick={() => quickStatus(ev, 'published')} className="rounded px-2 py-1 text-[10px] font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100">Publish</button>
+                  )}
+                  {ev.status === 'published' && (
+                    <>
+                      <button onClick={() => quickStatus(ev, 'draft')} className="rounded px-2 py-1 text-[10px] font-bold bg-slate-100 text-slate-700 hover:bg-slate-200">Unpublish</button>
+                      <button onClick={() => quickStatus(ev, 'completed')} className="rounded px-2 py-1 text-[10px] font-bold bg-blue-50 text-[#1B365D] hover:bg-blue-100">Complete</button>
+                    </>
+                  )}
                   <label
                     className="inline-flex rounded-lg p-1.5 text-indigo-700 hover:bg-indigo-50 cursor-pointer"
                     title="Upload Certificate Template"

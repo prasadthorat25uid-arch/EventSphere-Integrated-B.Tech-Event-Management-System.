@@ -23,33 +23,33 @@ export const AnalyticsPanel: React.FC<AnalyticsProps> = ({ analytics, onJump }) 
 
   return (
     <div className="space-y-6">
-      {/* Primary KPI Row */}
+      {/* Live Production KPI Grid */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
-          label="Total Integrated B.Tech Students"
-          value={kpis.totalStudents}
-          sublabel={`${kpis.cseStudents} CSE • ${kpis.aimlStudents} AIML`}
-          icon={<Users className="w-5 h-5" />}
+          label="Total Events"
+          value={kpis.totalEvents}
+          sublabel={`${kpis.upcomingEventsCount ?? 0} upcoming • ${kpis.completedEventsCount ?? 0} completed`}
+          icon={<Cpu className="w-5 h-5" />}
           accent="navy"
         />
         <StatCard
-          label="CSE Participation"
-          value={kpis.cseParticipation}
-          sublabel="Unique registered CSE students"
-          icon={<Cpu className="w-5 h-5" />}
+          label="Total Registrations"
+          value={kpis.totalRegistrations}
+          sublabel={`${kpis.totalStudents} students • ${kpis.cseParticipation} CSE • ${kpis.aimlParticipation} AIML`}
+          icon={<Users className="w-5 h-5" />}
           accent="indigo"
         />
         <StatCard
-          label="AIML Participation"
-          value={kpis.aimlParticipation}
-          sublabel="Unique registered AIML students"
-          icon={<Sparkles className="w-5 h-5" />}
-          accent="teal"
+          label="Present / Absent"
+          value={kpis.totalPresent}
+          sublabel={`${kpis.totalAbsent ?? 0} absent • ${kpis.pendingFeedback ?? 0} pending feedback`}
+          icon={<CheckCircle2 className="w-5 h-5" />}
+          accent="emerald"
         />
         <StatCard
-          label="Certificates Issued"
-          value={kpis.certificatesIssued}
-          sublabel={`${kpis.pendingCertificates} pending approval`}
+          label="Certificates Delivered"
+          value={kpis.certificatesDelivered ?? kpis.certificatesIssued}
+          sublabel={`${kpis.pendingCertificateUploads ?? 0} pending manual upload`}
           icon={<Award className="w-5 h-5" />}
           accent="gold"
         />

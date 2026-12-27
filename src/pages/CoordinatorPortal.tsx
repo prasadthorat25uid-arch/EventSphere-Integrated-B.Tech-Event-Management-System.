@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { QrCode, CheckCircle2, XCircle, Clock, Users, Search, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Html5Qrcode } from 'html5-qrcode';
+import { QrCode, CheckCircle2, XCircle, Clock, Users, Search, Sparkles, Camera, CameraOff, ShieldCheck } from 'lucide-react';
 import { api } from '../api';
 import type { EventItem, Registration } from '../types';
 import { StatusBadge, EmptyState, ToastContainer, type ToastMessage } from '../components/Ui';
-import { CertificateDesignStudio } from './admin/CertificateDesignStudio';
+import { PostEventPanel } from './admin/PostEventPanel';
 
 export const CoordinatorPortal: React.FC = () => {
   const [events, setEvents] = useState<EventItem[]>([]);
-  const [viewMode, setViewMode] = useState<'attendance' | 'studio'>('attendance');
+  const [viewMode, setViewMode] = useState<'attendance' | 'post_event'>('attendance');
+  const [cameraActive, setCameraActive] = useState(false);
+  const scannerRef = useRef<Html5Qrcode | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
   const [roster, setRoster] = useState<Registration[]>([]);
   const [qrInput, setQrInput] = useState('');
@@ -42,19 +45,19 @@ export const CoordinatorPortal: React.FC = () => {
     if (selectedEventId) loadRoster(selectedEventId).catch((e) => toast('error', e.message));
   }, [selectedEventId, loadRoster]);
 
-  const handleQrVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!qrInput.trim()) return;
+  const verifyTokenStr = useCallback(async (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
     try {
       const res = await api<{ verified: boolean; alreadyPresent: boolean; record: any }>(
         '/api/attendance/verify-qr',
-        { method: 'POST', body: JSON.stringify({ qr_token: qrInput.trim() }) }
+        { method: 'POST', body: JSON.stringify({ qr_token: clean }) }
       );
       setLastVerified(res.record);
       toast(
         res.alreadyPresent ? 'info' : 'success',
         res.alreadyPresent
-          ? `${res.record.student_name} was already marked Present.`
+          ? `Duplicate scan prevented: ${res.record.student_name} (${res.record.prn}) is already marked Present.`
           : `Verified Present: ${res.record.student_name} (${res.record.prn})`
       );
       setQrInput('');
@@ -62,6 +65,61 @@ export const CoordinatorPortal: React.FC = () => {
       await loadEvents();
     } catch (err: any) {
       toast('error', err.message || 'QR verification failed.');
+    }
+  }, [selectedEventId, loadRoster, loadEvents]);
+
+  const handleQrVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await verifyTokenStr(qrInput);
+  };
+
+  const stopCamera = useCallback(async () => {
+    if (scannerRef.current) {
+      try {
+        await scannerRef.current.stop();
+        scannerRef.current.clear();
+      } catch {
+        // ignore stop errors
+      }
+      scannerRef.current = null;
+    }
+    setCameraActive(false);
+  }, []);
+
+  const startCamera = async () => {
+    setCameraActive(true);
+    setTimeout(async () => {
+      try {
+        const scanner = new Html5Qrcode('qr-camera-reader');
+        scannerRef.current = scanner;
+        await scanner.start(
+          { facingMode: 'environment' },
+          { fps: 8, qrbox: { width: 220, height: 220 } },
+          async (decodedText) => {
+            await stopCamera();
+            await verifyTokenStr(decodedText);
+          },
+          () => {}
+        );
+      } catch (err: any) {
+        toast('error', err?.message || 'Camera access denied or unavailable. Use manual token input.');
+        setCameraActive(false);
+      }
+    }, 100);
+  };
+
+  useEffect(() => () => { stopCamera(); }, [stopCamera]);
+
+  const finalizeAttendance = async () => {
+    if (!selectedEventId) return;
+    if (!window.confirm('Finalize attendance for this event? All remaining Pending registered students will be marked Absent.')) return;
+    try {
+      const res = await api<{ markedAbsent: number }>(`/api/events/${selectedEventId}/finalize-attendance`, { method: 'POST' });
+      toast('success', `Attendance finalized! ${res.markedAbsent} remaining pending student(s) marked Absent.`);
+      await loadRoster(selectedEventId);
+      await loadEvents();
+    } catch (err: any) {
+      toast('error', err.message || 'Failed to finalize attendance.');
     }
   };
 
@@ -97,15 +155,15 @@ export const CoordinatorPortal: React.FC = () => {
             Event Check-In Desk • Sanjivani University
           </p>
           <h1 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#1B365D]">
-            {viewMode === 'studio' ? 'Certificate Design Studio' : 'Coordinator QR Attendance Verification'}
+            {viewMode === 'post_event' ? 'Post-Event Manual Certificates' : 'Coordinator QR Attendance Verification'}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            {viewMode === 'studio'
-              ? 'Design, preview, assign, and bulk-generate certificates for your authorized events.'
-              : 'Scan or enter student QR entry pass tokens, or manage manual attendance for assigned events.'}
+            {viewMode === 'post_event'
+              ? 'Upload original student PDF certificates and deliver them securely to verified Present students.'
+              : 'Scan student QR entry passes via device camera, verify tokens manually, or finalize attendance.'}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             onClick={() => setViewMode('attendance')}
             className={viewMode === 'attendance' ? 'su-btn-primary text-xs' : 'su-btn-secondary text-xs'}
@@ -113,21 +171,21 @@ export const CoordinatorPortal: React.FC = () => {
             <QrCode className="w-4 h-4" /> QR Attendance
           </button>
           <button
-            onClick={() => setViewMode('studio')}
-            className={viewMode === 'studio' ? 'su-btn-accent text-xs' : 'su-btn-secondary text-xs'}
+            onClick={() => setViewMode('post_event')}
+            className={viewMode === 'post_event' ? 'su-btn-accent text-xs' : 'su-btn-secondary text-xs'}
           >
-            <Sparkles className="w-4 h-4" /> Certificate Studio
+            <Sparkles className="w-4 h-4" /> Post-Event & Certs
           </button>
         </div>
       </div>
 
-      {viewMode === 'studio' ? (
-        <CertificateDesignStudio events={events} onRefreshEvents={loadEvents} toast={toast} />
+      {viewMode === 'post_event' ? (
+        <PostEventPanel events={events} onRefreshEvents={loadEvents} toast={toast} />
       ) : (
       <>
 
       {/* QR Verification Box */}
-      <div className="su-card p-6 border-l-4 border-l-[#1B365D]">
+      <div className="su-card p-6 border-l-4 border-l-[#1B365D] space-y-4">
         <form onSubmit={handleQrVerify} className="flex flex-col sm:flex-row gap-3">
           <div className="relative flex-1">
             <QrCode className="w-5 h-5 text-[#1B365D] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -140,10 +198,22 @@ export const CoordinatorPortal: React.FC = () => {
             />
           </div>
           <button type="submit" className="su-btn-primary shrink-0">
-            <CheckCircle2 className="w-4 h-4" />
-            Verify Entry Pass
+            <CheckCircle2 className="w-4 h-4" /> Verify Pass
+          </button>
+          <button
+            type="button"
+            onClick={cameraActive ? stopCamera : startCamera}
+            className={cameraActive ? 'su-btn-secondary shrink-0 text-rose-700 border-rose-200' : 'su-btn-accent shrink-0'}
+          >
+            {cameraActive ? <CameraOff className="w-4 h-4" /> : <Camera className="w-4 h-4" />}
+            {cameraActive ? 'Stop Camera' : 'Scan with Camera'}
           </button>
         </form>
+        {cameraActive && (
+          <div className="max-w-sm mx-auto rounded-xl overflow-hidden border-2 border-[#1B365D] bg-slate-900 p-2">
+            <div id="qr-camera-reader" className="w-full" />
+          </div>
+        )}
         {lastVerified && (
           <div className="mt-4 rounded-xl bg-emerald-50 border border-emerald-200 p-4 flex flex-wrap items-center justify-between gap-3 text-sm">
             <div>
@@ -198,15 +268,20 @@ export const CoordinatorPortal: React.FC = () => {
               <h2 className="text-base font-bold text-[#1B365D]">
                 Student Attendance Roster ({filteredRoster.length})
               </h2>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search PRN, name, token…"
-                  className="su-input pl-9 py-2 text-xs"
-                />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full sm:w-56">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search PRN, name, token…"
+                    className="su-input pl-9 py-2 text-xs"
+                  />
+                </div>
+                <button onClick={finalizeAttendance} className="su-btn-secondary text-xs py-2 text-[#1B365D]">
+                  <ShieldCheck className="w-4 h-4" /> Finalize Attendance
+                </button>
               </div>
             </div>
 

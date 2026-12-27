@@ -306,6 +306,76 @@ export function initDatabase() {
   db.exec(`UPDATE users SET last_password_change_at = created_at WHERE last_password_change_at IS NULL`);
   db.exec(`UPDATE users SET activation_status = CASE WHEN is_active = 1 THEN 'active' ELSE 'deactivated' END WHERE activation_status IS NULL OR activation_status = ''`);
 
+  // Safe idempotent migrations for events table (Post-Event & Registration window)
+  const eventCols = new Set(db.prepare('PRAGMA table_info(events)').all().map((c) => c.name));
+  const eventMigrations = [
+    ['registration_start_date', 'ALTER TABLE events ADD COLUMN registration_start_date TEXT'],
+    ['attendance_finalized_at', 'ALTER TABLE events ADD COLUMN attendance_finalized_at TEXT'],
+    ['attendance_finalized_by', 'ALTER TABLE events ADD COLUMN attendance_finalized_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+  ];
+  for (const [col, sql] of eventMigrations) {
+    if (!eventCols.has(col)) db.exec(sql);
+  }
+
+  // Safe idempotent migrations for coordinator permissions
+  const ecCols = new Set(db.prepare('PRAGMA table_info(event_coordinators)').all().map((c) => c.name));
+  if (!ecCols.has('can_scan_attendance')) {
+    db.exec('ALTER TABLE event_coordinators ADD COLUMN can_scan_attendance INTEGER NOT NULL DEFAULT 1');
+  }
+  if (!ecCols.has('can_manage_certs')) {
+    db.exec('ALTER TABLE event_coordinators ADD COLUMN can_manage_certs INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!ecCols.has('can_view_reports')) {
+    db.exec('ALTER TABLE event_coordinators ADD COLUMN can_view_reports INTEGER NOT NULL DEFAULT 1');
+  }
+
+  // Manual Certificates & Delivery Tracking (replaces automatic generation!)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS manual_certificates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      event_registration_id INTEGER REFERENCES event_registrations(id) ON DELETE SET NULL,
+      prn_number TEXT NOT NULL,
+      student_name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      file_url TEXT NOT NULL,
+      original_filename TEXT NOT NULL,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      approval_status TEXT NOT NULL CHECK(approval_status IN ('pending', 'approved', 'rejected')) DEFAULT 'approved',
+      delivery_status TEXT NOT NULL CHECK(delivery_status IN ('pending', 'sent', 'failed')) DEFAULT 'pending',
+      delivery_attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      delivered_at TEXT,
+      uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      uploaded_by_name TEXT NOT NULL DEFAULT '',
+      uploaded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(event_id, prn_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS experience_submissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      event_registration_id INTEGER REFERENCES event_registrations(id) ON DELETE SET NULL,
+      prn_number TEXT NOT NULL,
+      student_name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      feedback_text TEXT NOT NULL DEFAULT '',
+      rating INTEGER CHECK(rating BETWEEN 1 AND 5),
+      photo_url TEXT,
+      status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'resubmission_requested')) DEFAULT 'pending',
+      review_note TEXT NOT NULL DEFAULT '',
+      reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      reviewed_at TEXT,
+      submitted_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_manual_certs_event ON manual_certificates(event_id);
+    CREATE INDEX IF NOT EXISTS idx_manual_certs_prn ON manual_certificates(prn_number);
+    CREATE INDEX IF NOT EXISTS idx_exp_sub_event ON experience_submissions(event_id);
+  `);
+
+  // Safe idempotent migrations for certificates table
   const certCols = new Set(db.prepare('PRAGMA table_info(certificates)').all().map((c) => c.name));
   const certMigrations = [
     ['template_id', 'ALTER TABLE certificates ADD COLUMN template_id INTEGER REFERENCES certificate_templates(id) ON DELETE SET NULL'],

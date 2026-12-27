@@ -1277,6 +1277,12 @@ app.post('/api/event-pass/feedback', requireStudentEventSession, (req, res) => {
       `INSERT INTO event_feedback (event_id, event_registration_id, rating, comments) VALUES (?, ?, ?, ?)`
     )
     .run(s.event_id, s.event_registration_id, rating, comments);
+  // Mirror into experience_submissions for HOD Verification queue
+  db.prepare(
+    `INSERT INTO experience_submissions (event_id, event_registration_id, prn_number, student_name, email, feedback_text, rating, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`
+  ).run(s.event_id, s.event_registration_id, s.prn_number, s.full_name, s.email, comments, rating);
+
   res.status(201).json({ feedback: db.prepare('SELECT * FROM event_feedback WHERE id = ?').get(Number(ins.lastInsertRowid)) });
 });
 
@@ -1417,11 +1423,28 @@ app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
 });
 
 app.patch('/api/attendance/:registrationId', requireAuth, (req, res) => {
-  const regId = Number(req.params.registrationId);
+  const rawId = String(req.params.registrationId || '');
   const { attendance_status } = req.body || {};
   if (!['present', 'absent', 'pending'].includes(attendance_status)) {
     return res.status(400).json({ error: 'Invalid attendance status.' });
   }
+  const ts = attendance_status === 'pending' ? null : new Date().toISOString().slice(0, 19).replace('T', ' ');
+  const by = attendance_status === 'pending' ? null : req.user.id;
+
+  if (rawId.startsWith('er-')) {
+    const erId = Number(rawId.slice(3));
+    const er = db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(erId);
+    if (!er) return res.status(404).json({ error: 'Event registration not found.' });
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, er.event_id)) {
+      return res.status(403).json({ error: 'Not authorized to verify attendance for this event.' });
+    }
+    db.prepare(
+      'UPDATE event_registrations SET attendance_status = ?, attendance_verified_at = ?, attendance_verified_by = ? WHERE id = ?'
+    ).run(attendance_status, ts, by, erId);
+    return res.json({ success: true, attendance_status });
+  }
+
+  const regId = Number(rawId);
   const reg = db.prepare('SELECT * FROM registrations WHERE id = ?').get(regId);
   if (!reg) return res.status(404).json({ error: 'Registration not found.' });
   if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
@@ -1431,13 +1454,373 @@ app.patch('/api/attendance/:registrationId', requireAuth, (req, res) => {
     `UPDATE registrations
      SET attendance_status = ?, attendance_verified_at = ?, attendance_verified_by = ?
      WHERE id = ?`
-  ).run(
-    attendance_status,
-    attendance_status === 'pending' ? null : new Date().toISOString().slice(0, 19).replace('T', ' '),
-    attendance_status === 'pending' ? null : req.user.id,
-    regId
-  );
+  ).run(attendance_status, ts, by, regId);
+  db.prepare(
+    `UPDATE event_registrations SET attendance_status = ?, attendance_verified_at = ?, attendance_verified_by = ?
+     WHERE UPPER(qr_token) = UPPER(?)`
+  ).run(attendance_status, ts, by, reg.qr_token);
   res.json({ success: true, attendance_status });
+});
+
+app.post('/api/events/:id/finalize-attendance', requireAuth, (req, res) => {
+  const eventId = Number(req.params.id);
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    return res.status(403).json({ error: 'Only HOD/Admins or assigned coordinators can finalize attendance.' });
+  }
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+  if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  const r1 = db
+    .prepare("UPDATE registrations SET attendance_status = 'absent', attendance_verified_at = ?, attendance_verified_by = ? WHERE event_id = ? AND status = 'registered' AND attendance_status = 'pending'")
+    .run(ts, req.user.id, eventId);
+  const r2 = db
+    .prepare("UPDATE event_registrations SET attendance_status = 'absent', attendance_verified_at = ?, attendance_verified_by = ? WHERE event_id = ? AND registration_status = 'confirmed' AND attendance_status = 'pending'")
+    .run(ts, req.user.id, eventId);
+
+  db.prepare('UPDATE events SET attendance_finalized_at = ?, attendance_finalized_by = ? WHERE id = ?').run(ts, req.user.id, eventId);
+
+  res.json({
+    success: true,
+    markedAbsent: Math.max(Number(r1.changes || 0), Number(r2.changes || 0)),
+    finalized_at: ts,
+  });
+});
+
+// ========================
+// POST-EVENT MANAGEMENT & MANUAL CERTIFICATE UPLOAD/DELIVERY
+// ========================
+app.get('/api/admin/post-event/:eventId', requireAuth, (req, res) => {
+  const eventId = Number(req.params.eventId);
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    return res.status(403).json({ error: 'Not authorized to access post-event management for this event.' });
+  }
+  const event = db
+    .prepare('SELECT e.*, c.name as club_name FROM events e LEFT JOIN clubs c ON c.id = e.club_id WHERE e.id = ?')
+    .get(eventId);
+  if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+  const students = db
+    .prepare(
+      `SELECT er.*,
+              (SELECT rating FROM event_feedback ef WHERE ef.event_id = er.event_id AND ef.event_registration_id = er.id LIMIT 1) as feedback_rating,
+              (SELECT comments FROM event_feedback ef WHERE ef.event_id = er.event_id AND ef.event_registration_id = er.id LIMIT 1) as feedback_comments,
+              (SELECT status FROM experience_submissions ex WHERE ex.event_id = er.event_id AND UPPER(ex.prn_number) = UPPER(er.prn_number) ORDER BY ex.id DESC LIMIT 1) as experience_status,
+              mc.id as manual_cert_id,
+              mc.file_url as manual_cert_url,
+              mc.original_filename as manual_cert_filename,
+              mc.approval_status as manual_cert_approval,
+              mc.delivery_status as manual_cert_delivery,
+              mc.delivery_attempts as manual_cert_attempts,
+              mc.last_error as manual_cert_error,
+              mc.delivered_at as manual_cert_delivered_at,
+              mc.uploaded_at as manual_cert_uploaded_at
+       FROM event_registrations er
+       LEFT JOIN manual_certificates mc ON mc.event_id = er.event_id AND UPPER(mc.prn_number) = UPPER(er.prn_number)
+       WHERE er.event_id = ? AND er.registration_status = 'confirmed'
+       ORDER BY CASE er.attendance_status WHEN 'present' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, er.full_name ASC`
+    )
+    .all(eventId);
+
+  const summary = {
+    totalRegistered: students.length,
+    presentCount: students.filter((s) => s.attendance_status === 'present').length,
+    absentCount: students.filter((s) => s.attendance_status === 'absent').length,
+    pendingAttendance: students.filter((s) => s.attendance_status === 'pending').length,
+    feedbackSubmitted: students.filter((s) => s.feedback_rating !== null).length,
+    certsUploaded: students.filter((s) => Boolean(s.manual_cert_id)).length,
+    certsPendingUpload: students.filter((s) => s.attendance_status === 'present' && !s.manual_cert_id).length,
+    certsSent: students.filter((s) => s.manual_cert_delivery === 'sent').length,
+    certsFailed: students.filter((s) => s.manual_cert_delivery === 'failed').length,
+  };
+
+  res.json({ event, summary, students });
+});
+
+app.post(
+  '/api/admin/post-event/:eventId/certificates/upload',
+  requireAuth,
+  uploadCertificateFile.single('file'),
+  (req, res) => {
+    const eventId = Number(req.params.eventId);
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+      if (req.file) fs.unlink(req.file.path, () => {});
+      return res.status(403).json({ error: 'Not authorized to upload certificates for this event.' });
+    }
+    if (!req.file) return res.status(400).json({ error: 'Please select a valid PDF certificate file.' });
+
+    const prn = String(req.body?.prn_number || '').trim().toUpperCase();
+    if (!prn) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(400).json({ error: 'Student PRN number is required to match this certificate.' });
+    }
+
+    const reg = db
+      .prepare("SELECT * FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ? AND registration_status = 'confirmed'")
+      .get(eventId, prn);
+    if (!reg) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(404).json({ error: `PRN ${prn} is not registered for this event. Certificate upload rejected to prevent mismatch.` });
+    }
+    if (reg.attendance_status !== 'present') {
+      fs.unlink(req.file.path, () => {});
+      return res.status(400).json({ error: `Only Present students are eligible for certificate delivery. ${reg.full_name} (${prn}) is currently "${reg.attendance_status}".` });
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM manual_certificates WHERE event_id = ? AND UPPER(prn_number) = ?')
+      .get(eventId, prn);
+    if (existing && existing.delivery_status === 'sent') {
+      fs.unlink(req.file.path, () => {});
+      return res.status(409).json({ error: `Certificate for ${reg.full_name} (${prn}) has already been delivered. Replacement is locked after delivery.` });
+    }
+
+    // Keep exact original uploaded PDF untouched!
+    const fileUrl = `/api/files/certificates/${req.file.filename}`;
+    if (existing) {
+      db.prepare(
+        `UPDATE manual_certificates
+         SET file_url = ?, original_filename = ?, file_size = ?, approval_status = 'approved',
+             delivery_status = 'pending', last_error = '', uploaded_by = ?, uploaded_by_name = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(fileUrl, req.file.originalname, req.file.size, req.user.id, req.user.full_name, existing.id);
+      return res.json({
+        success: true,
+        replaced: true,
+        certificate: db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(existing.id),
+      });
+    }
+
+    const ins = db
+      .prepare(
+        `INSERT INTO manual_certificates (
+          event_id, event_registration_id, prn_number, student_name, email,
+          file_url, original_filename, file_size, approval_status, delivery_status,
+          uploaded_by, uploaded_by_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', 'pending', ?, ?)`
+      )
+      .run(
+        eventId, reg.id, reg.prn_number, reg.full_name, reg.email,
+        fileUrl, req.file.originalname, req.file.size, req.user.id, req.user.full_name
+      );
+
+    res.status(201).json({
+      success: true,
+      replaced: false,
+      certificate: db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(Number(ins.lastInsertRowid)),
+    });
+  }
+);
+
+app.post(
+  '/api/admin/post-event/:eventId/certificates/bulk-upload',
+  requireAuth,
+  uploadCertificateFile.array('files', 100),
+  (req, res) => {
+    const eventId = Number(req.params.eventId);
+    const files = req.files || [];
+    if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+      files.forEach((f) => fs.unlink(f.path, () => {}));
+      return res.status(403).json({ error: 'Not authorized.' });
+    }
+    if (files.length === 0) return res.status(400).json({ error: 'Select one or more PDF files named with each student PRN.' });
+
+    const presentStudents = db
+      .prepare("SELECT * FROM event_registrations WHERE event_id = ? AND registration_status = 'confirmed' AND attendance_status = 'present'")
+      .all(eventId);
+
+    const matched = [];
+    const unmatched = [];
+
+    for (const file of files) {
+      const upperName = file.originalname.toUpperCase();
+      const student = presentStudents.find((s) => upperName.includes(s.prn_number.toUpperCase()));
+      if (!student) {
+        fs.unlink(file.path, () => {});
+        unmatched.push({ filename: file.originalname, reason: 'No matching Present student PRN found in filename.' });
+        continue;
+      }
+      const existing = db
+        .prepare('SELECT * FROM manual_certificates WHERE event_id = ? AND UPPER(prn_number) = ?')
+        .get(eventId, student.prn_number.toUpperCase());
+      if (existing && existing.delivery_status === 'sent') {
+        fs.unlink(file.path, () => {});
+        unmatched.push({ filename: file.originalname, reason: `Already delivered to ${student.full_name} (${student.prn_number}).` });
+        continue;
+      }
+      const fileUrl = `/api/files/certificates/${file.filename}`;
+      if (existing) {
+        db.prepare(
+          `UPDATE manual_certificates SET file_url=?, original_filename=?, file_size=?, delivery_status='pending', last_error='', uploaded_by=?, uploaded_by_name=?, updated_at=datetime('now') WHERE id=?`
+        ).run(fileUrl, file.originalname, file.size, req.user.id, req.user.full_name, existing.id);
+      } else {
+        db.prepare(
+          `INSERT INTO manual_certificates (event_id, event_registration_id, prn_number, student_name, email, file_url, original_filename, file_size, approval_status, delivery_status, uploaded_by, uploaded_by_name)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', 'pending', ?, ?)`
+        ).run(eventId, student.id, student.prn_number, student.full_name, student.email, fileUrl, file.originalname, file.size, req.user.id, req.user.full_name);
+      }
+      matched.push({ filename: file.originalname, prn_number: student.prn_number, student_name: student.full_name });
+    }
+
+    res.json({ success: true, matchedCount: matched.length, unmatchedCount: unmatched.length, matched, unmatched });
+  }
+);
+
+app.post('/api/admin/post-event/certificates/:id/deliver', requireAuth, (req, res) => {
+  const certId = Number(req.params.id);
+  const cert = db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(certId);
+  if (!cert) return res.status(404).json({ error: 'Uploaded certificate not found.' });
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, cert.event_id)) {
+    return res.status(403).json({ error: 'Not authorized.' });
+  }
+  if (cert.delivery_status === 'sent' && !req.body?.force) {
+    return res.status(409).json({ error: 'This certificate has already been delivered to the student. Duplicate delivery prevented.' });
+  }
+  if (req.body?.simulate_fail) {
+    db.prepare(
+      "UPDATE manual_certificates SET delivery_status = 'failed', delivery_attempts = delivery_attempts + 1, last_error = 'Simulated SMTP delivery failure — click Retry.' WHERE id = ?"
+    ).run(certId);
+    return res.json({ success: false, delivery_status: 'failed', certificate: db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(certId) });
+  }
+
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    "UPDATE manual_certificates SET delivery_status = 'sent', delivery_attempts = delivery_attempts + 1, last_error = '', delivered_at = ?, updated_at = datetime('now') WHERE id = ?"
+  ).run(ts, certId);
+
+  recordCertAudit({
+    eventId: cert.event_id,
+    action: 'manual_certificate_delivered',
+    actor: req.user,
+    details: `Delivered original PDF "${cert.original_filename}" to ${cert.student_name} (${cert.prn_number}) at ${cert.email}.`,
+  });
+
+  res.json({
+    success: true,
+    delivery_status: 'sent',
+    delivered_at: ts,
+    simulated_email: true,
+    certificate: db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(certId),
+  });
+});
+
+app.post('/api/admin/post-event/:eventId/certificates/deliver-bulk', requireAuth, (req, res) => {
+  const eventId = Number(req.params.eventId);
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, eventId)) {
+    return res.status(403).json({ error: 'Not authorized.' });
+  }
+  const pending = db
+    .prepare("SELECT * FROM manual_certificates WHERE event_id = ? AND approval_status = 'approved' AND delivery_status IN ('pending', 'failed')")
+    .all(eventId);
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  for (const cert of pending) {
+    db.prepare(
+      "UPDATE manual_certificates SET delivery_status = 'sent', delivery_attempts = delivery_attempts + 1, last_error = '', delivered_at = ?, updated_at = datetime('now') WHERE id = ?"
+    ).run(ts, cert.id);
+    recordCertAudit({
+      eventId,
+      action: 'manual_certificate_delivered',
+      actor: req.user,
+      details: `Bulk delivered "${cert.original_filename}" to ${cert.email}.`,
+    });
+  }
+  res.json({ success: true, deliveredCount: pending.length, simulated_email: true });
+});
+
+app.post('/api/admin/post-event/certificates/:id/retry', requireAuth, (req, res) => {
+  const certId = Number(req.params.id);
+  const cert = db.prepare('SELECT * FROM manual_certificates WHERE id = ?').get(certId);
+  if (!cert) return res.status(404).json({ error: 'Certificate not found.' });
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, cert.event_id)) {
+    return res.status(403).json({ error: 'Not authorized.' });
+  }
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    "UPDATE manual_certificates SET delivery_status = 'sent', delivery_attempts = delivery_attempts + 1, last_error = '', delivered_at = ?, updated_at = datetime('now') WHERE id = ?"
+  ).run(ts, certId);
+  res.json({ success: true, delivery_status: 'sent', delivered_at: ts, simulated_email: true });
+});
+
+// Experience & Photo Verification (Feedback + Photos for Present students)
+app.get('/api/admin/experiences', requireAuth, requireRole('admin'), (req, res) => {
+  const eventId = req.query.event_id && req.query.event_id !== 'all' ? Number(req.query.event_id) : null;
+  const rows = db
+    .prepare(
+      `SELECT ex.*, e.title as event_title, e.event_date, rv.full_name as reviewed_by_name
+       FROM experience_submissions ex
+       JOIN events e ON e.id = ex.event_id
+       LEFT JOIN users rv ON rv.id = ex.reviewed_by
+       ${eventId ? 'WHERE ex.event_id = ?' : ''}
+       ORDER BY CASE ex.status WHEN 'pending' THEN 0 WHEN 'resubmission_requested' THEN 1 ELSE 2 END, ex.submitted_at DESC`
+    )
+    .all(...(eventId ? [eventId] : []));
+  res.json({ submissions: rows });
+});
+
+app.patch('/api/admin/experiences/:id', requireAuth, requireRole('admin'), (req, res) => {
+  const { status, review_note = '' } = req.body || {};
+  if (!['approved', 'rejected', 'resubmission_requested', 'pending'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid verification status.' });
+  }
+  db.prepare(
+    `UPDATE experience_submissions SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`
+  ).run(status, review_note.trim(), req.user.id, Number(req.params.id));
+  res.json({ success: true });
+});
+
+// Full Coordinator Account Management
+app.get('/api/admin/coordinators', requireAuth, requireRole('admin'), (_req, res) => {
+  const coordinators = db
+    .prepare(
+      `SELECT u.id, u.full_name, u.prn, u.email, u.mobile, u.designation, u.is_active, u.last_login_at, u.created_at
+       FROM users u WHERE u.role = 'coordinator' ORDER BY u.full_name ASC`
+    )
+    .all();
+  const assignStmt = db.prepare(
+    `SELECT ec.id, ec.event_id, ec.assigned_role, ec.can_scan_attendance, ec.can_manage_certs, ec.can_view_reports,
+            e.title as event_title, e.event_date, e.status as event_status
+     FROM event_coordinators ec JOIN events e ON e.id = ec.event_id WHERE ec.user_id = ?`
+  );
+  res.json({
+    coordinators: coordinators.map((c) => ({ ...c, is_active: Boolean(c.is_active), assignments: assignStmt.all(c.id) })),
+  });
+});
+
+app.post('/api/admin/coordinators/create', requireAuth, requireRole('admin'), (req, res) => {
+  const { full_name, email, mobile, designation = 'Event Coordinator', password } = req.body || {};
+  if (!full_name?.trim() || !email?.trim() || !password || String(password).length < 6) {
+    return res.status(400).json({ error: 'Name, email, and password (min 6 chars) are required.' });
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  if (db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(cleanEmail)) {
+    return res.status(409).json({ error: `Email "${cleanEmail}" already exists.` });
+  }
+  const prn = `SUCOORD${Date.now().toString().slice(-5)}`;
+  const cse = db.prepare("SELECT id FROM branches WHERE code = 'CSE' LIMIT 1").get();
+  const ins = db
+    .prepare(
+      `INSERT INTO users (full_name, prn, email, mobile, department, programme, branch_id, academic_year, semester, role, designation, password_hash, is_active, activation_status)
+       VALUES (?, ?, ?, ?, 'College of Engineering', 'Integrated B.Tech', ?, '2026-27', 0, 'coordinator', ?, ?, 1, 'active')`
+    )
+    .run(full_name.trim(), prn, cleanEmail, (mobile || '0000000000').trim(), cse?.id || null, designation.trim(), hashPassword(password));
+  res.status(201).json({ success: true, user: formatUser(getUserById(Number(ins.lastInsertRowid))) });
+});
+
+app.patch('/api/admin/coordinators/:assignmentId/permissions', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.assignmentId);
+  const { can_scan_attendance, can_manage_certs, can_view_reports } = req.body || {};
+  db.prepare(
+    `UPDATE event_coordinators SET can_scan_attendance = ?, can_manage_certs = ?, can_view_reports = ? WHERE id = ?`
+  ).run(can_scan_attendance ? 1 : 0, can_manage_certs ? 1 : 0, can_view_reports ? 1 : 0, id);
+  res.json({ success: true });
+});
+
+app.patch('/api/admin/users/:id/status', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const isActive = Boolean(req.body?.is_active);
+  db.prepare("UPDATE users SET is_active = ?, activation_status = ?, token_version = token_version + 1 WHERE id = ?")
+    .run(isActive ? 1 : 0, isActive ? 'active' : 'deactivated', id);
+  res.json({ success: true, user: formatUser(getUserById(id)) });
 });
 
 // ========================
@@ -1899,8 +2282,16 @@ app.get('/api/admin/analytics', requireAuth, requireRole('admin'), (_req, res) =
   const pendingCertificates = db.prepare("SELECT COUNT(*) as c FROM certificates WHERE status = 'pending'").get().c;
   const pendingPhotos = db.prepare("SELECT COUNT(*) as c FROM participation_photos WHERE status = 'pending'").get().c;
   const totalEvents = db.prepare('SELECT COUNT(*) as c FROM events').get().c;
-  const totalRegistrations = db.prepare("SELECT COUNT(*) as c FROM registrations WHERE status = 'registered'").get().c;
-  const totalPresent = db.prepare("SELECT COUNT(*) as c FROM registrations WHERE attendance_status = 'present'").get().c;
+  const upcomingEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE status = 'published'").get().c;
+  const completedEventsCount = db.prepare("SELECT COUNT(*) as c FROM events WHERE status = 'completed'").get().c;
+  const totalRegistrations = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE registration_status = 'confirmed'").get().c;
+  const totalPresent = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE attendance_status = 'present'").get().c;
+  const totalAbsent = db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE attendance_status = 'absent'").get().c;
+  const feedbackCount = db.prepare('SELECT COUNT(*) as c FROM event_feedback').get().c;
+  const pendingFeedback = Math.max(0, totalPresent - feedbackCount);
+  const manualCertsUploaded = db.prepare('SELECT COUNT(*) as c FROM manual_certificates').get().c;
+  const pendingCertificateUploads = Math.max(0, totalPresent - manualCertsUploaded);
+  const certificatesDelivered = db.prepare("SELECT COUNT(*) as c FROM manual_certificates WHERE delivery_status = 'sent'").get().c;
 
   const branchRegistrations = db
     .prepare(
@@ -1982,8 +2373,14 @@ app.get('/api/admin/analytics', requireAuth, requireRole('admin'), (_req, res) =
       pendingCertificates,
       pendingPhotos,
       totalEvents,
+      upcomingEventsCount,
+      completedEventsCount,
       totalRegistrations,
       totalPresent,
+      totalAbsent,
+      pendingFeedback,
+      pendingCertificateUploads,
+      certificatesDelivered,
     },
     branchRegistrations,
     semesterParticipation,
@@ -2494,19 +2891,27 @@ app.delete('/api/admin/clubs/:id', requireAuth, requireRole('admin'), (req, res)
 // ADMIN: DEPARTMENT REPORTS & CSV EXPORT
 // ========================
 app.get('/api/admin/reports', requireAuth, requireRole('admin'), (req, res) => {
-  const { branch, semester, academic_year, category } = req.query;
-  const where = ["r.status = 'registered'"];
+  const { type = 'complete', event_id, from, to, branch, semester, academic_year, category } = req.query;
+  const where = ["er.registration_status = 'confirmed'"];
   const params = [];
+  if (event_id && event_id !== 'all') {
+    where.push('er.event_id = ?');
+    params.push(Number(event_id));
+  }
+  if (from) {
+    where.push('e.event_date >= ?');
+    params.push(String(from));
+  }
+  if (to) {
+    where.push('e.event_date <= ?');
+    params.push(String(to));
+  }
   if (branch && branch !== 'all') {
-    where.push('b.code = ?');
+    where.push('er.branch = ?');
     params.push(branch);
   }
-  if (semester && semester !== 'all') {
-    where.push('u.semester = ?');
-    params.push(Number(semester));
-  }
   if (academic_year && academic_year !== 'all') {
-    where.push('u.academic_year = ?');
+    where.push('er.academic_year = ?');
     params.push(academic_year);
   }
   if (category && category !== 'all') {
@@ -2516,18 +2921,20 @@ app.get('/api/admin/reports', requireAuth, requireRole('admin'), (req, res) => {
 
   const rows = db
     .prepare(
-      `SELECT u.full_name, u.prn, u.email, b.code as branch_code, b.name as branch_name,
-              u.academic_year, u.semester, e.title as event_title, e.category, e.event_date,
-              e.venue, r.attendance_status, r.registered_at,
-              COALESCE(cert.status, 'not_issued') as certificate_status,
-              COALESCE(cert.certificate_code, '') as certificate_code
-       FROM registrations r
-       JOIN users u ON u.id = r.student_id
-       LEFT JOIN branches b ON b.id = u.branch_id
-       JOIN events e ON e.id = r.event_id
-       LEFT JOIN certificates cert ON cert.event_id = r.event_id AND cert.student_id = r.student_id
+      `SELECT er.registration_code, er.full_name, er.prn_number as prn, er.email, er.contact_number,
+              er.department, er.branch as branch_code, er.branch as branch_name, er.academic_year,
+              e.title as event_title, e.category, e.event_date, e.venue, e.status as event_status,
+              er.attendance_status, er.created_at as registered_at,
+              ef.rating as feedback_rating, COALESCE(ef.comments, '') as feedback_comments,
+              COALESCE(mc.delivery_status, 'not_uploaded') as certificate_status,
+              COALESCE(mc.original_filename, '') as certificate_file,
+              COALESCE(mc.delivered_at, '') as delivered_at
+       FROM event_registrations er
+       JOIN events e ON e.id = er.event_id
+       LEFT JOIN event_feedback ef ON ef.event_id = er.event_id AND ef.event_registration_id = er.id
+       LEFT JOIN manual_certificates mc ON mc.event_id = er.event_id AND UPPER(mc.prn_number) = UPPER(er.prn_number)
        WHERE ${where.join(' AND ')}
-       ORDER BY e.event_date DESC, b.code ASC, u.full_name ASC`
+       ORDER BY e.event_date DESC, er.full_name ASC`
     )
     .all(...params);
 
@@ -2535,27 +2942,33 @@ app.get('/api/admin/reports', requireAuth, requireRole('admin'), (req, res) => {
     totalRecords: rows.length,
     uniqueStudents: new Set(rows.map((r) => r.prn)).size,
     presentCount: rows.filter((r) => r.attendance_status === 'present').length,
-    certificatesApproved: rows.filter((r) => r.certificate_status === 'approved').length,
+    absentCount: rows.filter((r) => r.attendance_status === 'absent').length,
+    feedbackCount: rows.filter((r) => r.feedback_rating !== null).length,
+    certificatesDelivered: rows.filter((r) => r.certificate_status === 'sent').length,
   };
 
   if (req.query.format === 'csv') {
-    const headers = [
-      'Student Name', 'PRN', 'University Email', 'Branch', 'Academic Year', 'Semester',
-      'Event Title', 'Category', 'Event Date', 'Venue', 'Attendance Status', 'Certificate Status', 'Certificate Code',
-    ];
-    const lines = [
-      headers.map(csvEscape).join(','),
-      ...rows.map((r) =>
-        [
-          r.full_name, r.prn, r.email, r.branch_name, r.academic_year, `Sem ${r.semester}`,
-          r.event_title, r.category, r.event_date, r.venue, r.attendance_status, r.certificate_status, r.certificate_code,
-        ]
-          .map(csvEscape)
-          .join(',')
-      ),
-    ];
+    let headers;
+    let mapRow;
+    if (type === 'registration') {
+      headers = ['Registration ID', 'Student Name', 'PRN', 'Email', 'Contact', 'Department', 'Branch', 'Event', 'Date', 'Registered At'];
+      mapRow = (r) => [r.registration_code, r.full_name, r.prn, r.email, r.contact_number, r.department, r.branch_code, r.event_title, r.event_date, r.registered_at];
+    } else if (type === 'attendance') {
+      headers = ['Registration ID', 'Student Name', 'PRN', 'Branch', 'Event', 'Date', 'Attendance Status'];
+      mapRow = (r) => [r.registration_code, r.full_name, r.prn, r.branch_code, r.event_title, r.event_date, r.attendance_status];
+    } else if (type === 'feedback') {
+      headers = ['Student Name', 'PRN', 'Email', 'Event', 'Date', 'Rating', 'Comments'];
+      mapRow = (r) => [r.full_name, r.prn, r.email, r.event_title, r.event_date, r.feedback_rating ?? '', r.feedback_comments];
+    } else if (type === 'certificate_delivery') {
+      headers = ['Student Name', 'PRN', 'Email', 'Event', 'Attendance', 'Certificate File', 'Delivery Status', 'Delivered At'];
+      mapRow = (r) => [r.full_name, r.prn, r.email, r.event_title, r.attendance_status, r.certificate_file, r.certificate_status, r.delivered_at];
+    } else {
+      headers = ['Registration ID', 'Student Name', 'PRN', 'Email', 'Branch', 'Event', 'Category', 'Date', 'Attendance', 'Feedback Rating', 'Certificate Status', 'Delivered At'];
+      mapRow = (r) => [r.registration_code, r.full_name, r.prn, r.email, r.branch_code, r.event_title, r.category, r.event_date, r.attendance_status, r.feedback_rating ?? '', r.certificate_status, r.delivered_at];
+    }
+    const lines = [headers.map(csvEscape).join(','), ...rows.map((r) => mapRow(r).map(csvEscape).join(','))];
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="sanjivani-ibtech-eventsphere-report.csv"');
+    res.setHeader('Content-Disposition', `attachment; filename="sanjivani-eventsphere-${type}-report.csv"`);
     return res.send(lines.join('\r\n'));
   }
 
