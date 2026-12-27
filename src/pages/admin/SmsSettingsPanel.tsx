@@ -24,8 +24,10 @@ export const SmsSettingsPanel: React.FC<{
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [loadError, setLoadError] = useState('');
 
   const load = useCallback(async () => {
+    setLoadError('');
     try {
       const q = statusFilter !== 'all' ? `?status=${statusFilter}` : '';
       const [sRes, lRes, aRes] = await Promise.all([
@@ -38,7 +40,9 @@ export const SmsSettingsPanel: React.FC<{
       setSummary(lRes.summary);
       setAuditLogs(aRes.logs || []);
     } catch (e: any) {
-      toast('error', e.message || 'Failed to load SMS settings.');
+      const msg = e.message || 'Failed to load SMS settings.';
+      setLoadError(msg);
+      toast('error', msg);
     }
   }, [statusFilter, toast]);
 
@@ -101,6 +105,14 @@ export const SmsSettingsPanel: React.FC<{
   };
 
   if (!settings) {
+    if (loadError) {
+      return (
+        <div className="su-card p-6 border-l-4 border-l-rose-600 text-sm text-rose-800 space-y-3">
+          <p><strong>Could not load SMS Gateway Settings:</strong> {loadError}</p>
+          <button onClick={load} className="su-btn-secondary text-xs">Retry</button>
+        </div>
+      );
+    }
     return <div className="su-card p-8 text-center text-sm text-slate-500">Loading SMS Gateway Settings…</div>;
   }
 
