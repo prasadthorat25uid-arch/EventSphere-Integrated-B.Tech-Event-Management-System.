@@ -21,9 +21,8 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
     prn_number: '',
     department: 'College of Engineering',
     branch: 'CSE',
-    email: '',
     mobile: '',
-    academic_year: '2026-27',
+    academic_year: 'FY (2026-27)',
   });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -80,8 +79,8 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
             <p className="text-xs text-slate-600 pt-2">
               Reference ID: <strong className="font-mono text-[#1B365D]">{submitted.registration?.registration_code}</strong>
               <br />
-              Once approved by the HOD/Admin, your unique <strong>Event Pass & QR Code</strong> will be emailed to{' '}
-              <strong>{submitted.registration?.email}</strong> and available in <strong>My Event Pass / Post-Event</strong>.
+              Once approved by the Admin, your unique <strong>Event Pass & QR Code</strong> will be sent by <strong>SMS</strong> to{' '}
+              <strong>{submitted.registration?.contact_number}</strong> and available in <strong>My Event Pass</strong>.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -115,9 +114,15 @@ export const EventRegistrationOtpModal: React.FC<Props> = ({ open, onClose, even
               <label className="font-semibold text-slate-700 block mb-1">Mobile Number *</label>
               <input required maxLength={10} value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value.replace(/\D/g, '') })} placeholder="10-digit mobile" className="su-input text-xs font-mono" />
             </div>
-            <div className="sm:col-span-2">
-              <label className="font-semibold text-slate-700 block mb-1">Email Address *</label>
-              <input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="name@sanjivani.edu.in" className="su-input text-xs" />
+            <div>
+              <label className="font-semibold text-slate-700 block mb-1">Year / Academic Class *</label>
+              <select required value={form.academic_year} onChange={(e) => setForm({ ...form, academic_year: e.target.value })} className="su-input text-xs">
+                <option value="FY (2026-27)">First Year (FY)</option>
+                <option value="SY (2026-27)">Second Year (SY)</option>
+                <option value="TY (2026-27)">Third Year (TY)</option>
+                <option value="B.Tech Final Year (2026-27)">Final Year (B.Tech)</option>
+                <option value="Integrated 5th Year (2026-27)">Integrated 5th Year</option>
+              </select>
             </div>
             <div>
               <label className="font-semibold text-slate-700 block mb-1">Department *</label>

@@ -315,11 +315,76 @@ export function initDatabase() {
     ['department', "ALTER TABLE events ADD COLUMN department TEXT NOT NULL DEFAULT 'College of Engineering'"],
     ['banner_url', 'ALTER TABLE events ADD COLUMN banner_url TEXT'],
     ['lifecycle_status', "ALTER TABLE events ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'published'"],
+    ['rules', "ALTER TABLE events ADD COLUMN rules TEXT NOT NULL DEFAULT ''"],
+    ['coordinator_id', 'ALTER TABLE events ADD COLUMN coordinator_id INTEGER REFERENCES users(id) ON DELETE SET NULL'],
   ];
   for (const [col, sql] of eventMigrations) {
     if (!eventCols.has(col)) db.exec(sql);
   }
   db.exec(`UPDATE events SET lifecycle_status = status WHERE lifecycle_status IS NULL OR lifecycle_status = ''`);
+
+  // Safe idempotent migrations for event_registrations SMS delivery tracking
+  const erSmsCols = new Set(db.prepare('PRAGMA table_info(event_registrations)').all().map((c) => c.name));
+  const erSmsMigrations = [
+    ['pass_sms_status', "ALTER TABLE event_registrations ADD COLUMN pass_sms_status TEXT NOT NULL DEFAULT 'pending'"],
+    ['pass_sms_attempts', 'ALTER TABLE event_registrations ADD COLUMN pass_sms_attempts INTEGER NOT NULL DEFAULT 0'],
+    ['pass_sms_sent_at', 'ALTER TABLE event_registrations ADD COLUMN pass_sms_sent_at TEXT'],
+    ['pass_sms_error', "ALTER TABLE event_registrations ADD COLUMN pass_sms_error TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [col, sql] of erSmsMigrations) {
+    if (!erSmsCols.has(col)) db.exec(sql);
+  }
+
+  // SMS Settings, SMS Delivery Logs, Login Rate Limiting & Admin Audit Logs
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sms_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      admin_mobile TEXT NOT NULL DEFAULT '7720930334',
+      provider TEXT NOT NULL DEFAULT 'auto',
+      sender_id TEXT NOT NULL DEFAULT 'EVTSPH',
+      enabled_events TEXT NOT NULL DEFAULT '{"new_registration":true,"registration_decision":true,"pass_generated":true,"new_feedback":true,"feedback_decision":true,"certificate_generated":true,"sms_failure":true}',
+      templates TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+    );
+    INSERT OR IGNORE INTO sms_settings (id, admin_mobile) VALUES (1, '7720930334');
+
+    CREATE TABLE IF NOT EXISTS sms_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      event_registration_id INTEGER REFERENCES event_registrations(id) ON DELETE SET NULL,
+      recipient_mobile TEXT NOT NULL,
+      recipient_role TEXT NOT NULL CHECK(recipient_role IN ('student', 'admin')) DEFAULT 'student',
+      notification_type TEXT NOT NULL,
+      message_body TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'none',
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK(status IN ('pending', 'sent', 'delivered', 'failed')) DEFAULT 'pending',
+      error_message TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 1,
+      sent_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS login_attempts (
+      identifier_key TEXT PRIMARY KEY,
+      ip TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      locked_until TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      actor_email TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL DEFAULT '',
+      target_id TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
 
   // Safe idempotent migrations for coordinator permissions
   const ecCols = new Set(db.prepare('PRAGMA table_info(event_coordinators)').all().map((c) => c.name));
@@ -762,9 +827,9 @@ function seedDatabase() {
     VALUES (?, ?, ?, ?, 'College of Engineering', 'Integrated B.Tech', ?, ?, ?, ?, ?, ?)
   `);
 
-  const adminHash = hashPassword('8010989708');
-  const coordHash = hashPassword('Coord@2026');
-  const studentHash = hashPassword('Student@2026');
+  const adminHash = hashPassword(process.env.INITIAL_HOD_PASSWORD || crypto.randomBytes(24).toString('hex'));
+  const coordHash = hashPassword(process.env.INITIAL_COORDINATOR_PASSWORD || crypto.randomBytes(24).toString('hex'));
+  const studentHash = hashPassword(crypto.randomBytes(24).toString('hex'));
 
   const adminRes = insertUser.run(
     'Sachin Babulal Jadhav',

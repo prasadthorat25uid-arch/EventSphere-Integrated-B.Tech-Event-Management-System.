@@ -189,15 +189,15 @@ export const MyEventPassPage: React.FC = () => {
         <form onSubmit={handleLogin} className="su-card p-6 sm:p-8 max-w-lg mx-auto space-y-4 text-xs">
           <div className="rounded-lg bg-blue-50 border border-blue-200 px-3.5 py-2.5 text-[#1B365D] flex items-start gap-2">
             <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>Enter your <strong>PRN Number</strong> and the <strong>Email or Mobile</strong> used during event registration so only you can view your records.</span>
+            <span>Enter your <strong>PRN Number</strong> and the <strong>10-digit Mobile Number</strong> (or Email) used during event registration so only you can view your records.</span>
           </div>
           <div>
             <label className="font-semibold text-slate-700 block mb-1">PRN Number *</label>
             <input required value={prn} onChange={(e) => setPrn(e.target.value.toUpperCase())} placeholder="e.g. SU24IBCSE001" className="su-input font-mono uppercase" />
           </div>
           <div>
-            <label className="font-semibold text-slate-700 block mb-1">Registered Email Address or 10-digit Mobile *</label>
-            <input required value={emailOrMobile} onChange={(e) => setEmailOrMobile(e.target.value)} placeholder="aarav.patil@sanjivani.edu.in" className="su-input" />
+            <label className="font-semibold text-slate-700 block mb-1">Registered 10-digit Mobile Number *</label>
+            <input required value={emailOrMobile} onChange={(e) => setEmailOrMobile(e.target.value)} placeholder="9876543210" className="su-input font-mono" />
           </div>
           <button type="submit" disabled={busy} className="su-btn-primary w-full py-2.5">
             {busy ? 'Verifying…' : 'Open My Events, Passes & Certificates'}
@@ -224,9 +224,9 @@ export const MyEventPassPage: React.FC = () => {
                 const fbEditable = !r.feedback_status || r.feedback_status === 'resubmission_requested';
                 const certStatus = r.certificate_pdf_url
                   ? r.certificate_email_status === 'sent'
-                    ? 'Email Sent'
+                    ? 'SMS Sent'
                     : r.certificate_email_status === 'failed'
-                      ? 'Email Failed'
+                      ? 'SMS Failed'
                       : 'Generated'
                   : r.feedback_status === 'approved'
                     ? 'Pending Generation'
@@ -243,7 +243,7 @@ export const MyEventPassPage: React.FC = () => {
                       <div><span className="text-slate-500 block">Registration</span><StatusBadge status={r.approval_status === 'approved' ? 'approved' : r.approval_status === 'rejected' ? 'rejected' : 'pending'} label={r.approval_status.replace(/_/g, ' ')} /></div>
                       <div><span className="text-slate-500 block">Attendance</span><StatusBadge status={r.attendance_status} label={r.attendance_status === 'pending' ? 'Registered' : r.attendance_status} /></div>
                       <div><span className="text-slate-500 block">Feedback</span><StatusBadge status={r.feedback_status === 'approved' ? 'approved' : r.feedback_status === 'rejected' ? 'rejected' : r.feedback_status ? 'pending' : 'draft'} label={(r.feedback_status || 'Not Submitted').replace(/_/g, ' ')} /></div>
-                      <div><span className="text-slate-500 block">Certificate</span><StatusBadge status={certStatus === 'Email Sent' || certStatus === 'Generated' ? 'approved' : certStatus === 'Email Failed' ? 'rejected' : 'draft'} label={certStatus} /></div>
+                      <div><span className="text-slate-500 block">Certificate</span><StatusBadge status={certStatus === 'SMS Sent' || certStatus === 'Generated' ? 'approved' : certStatus === 'SMS Failed' ? 'rejected' : 'draft'} label={certStatus} /></div>
                     </div>
 
                     <div className="mt-auto flex flex-wrap gap-2 pt-2 border-t border-slate-100">

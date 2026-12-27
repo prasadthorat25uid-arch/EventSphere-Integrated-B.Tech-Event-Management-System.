@@ -39,6 +39,13 @@ import {
   saveGeneratedPdf,
 } from './certificatePdf.js';
 import { getSupabaseConfig, verifyViaSupabaseAuth } from './supabaseAuth.js';
+import {
+  sendSms,
+  notifyAdminSms,
+  getSmsGatewayConfig,
+  renderSmsTemplate,
+  DEFAULT_SMS_TEMPLATES,
+} from './sms.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -122,9 +129,44 @@ function getUserById(id) {
     .get(id);
 }
 
+function parseCookieToken(req) {
+  const cookieHeader = req.headers.cookie || '';
+  const match = cookieHeader.match(/(?:^|;\s*)eventsphere_session=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function setSessionCookie(res, token) {
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  const parts = [
+    `eventsphere_session=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=28800',
+  ];
+  if (isProd) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res) {
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  const parts = ['eventsphere_session=', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (isProd) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function recordAdminAudit(actor, action, targetType = '', targetId = '', details = '') {
+  try {
+    db.prepare(
+      `INSERT INTO admin_audit_logs (actor_id, actor_email, action, target_type, target_id, details)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(actor?.id ?? null, actor?.email || '', action, targetType, String(targetId ?? ''), details);
+  } catch { /* non-fatal */ }
+}
+
 // Auth middleware
 function requireAuth(req, res, next) {
-  const token = extractToken(req);
+  const token = extractToken(req) || parseCookieToken(req);
   if (!token) return res.status(401).json({ error: 'Authentication required.' });
   const payload = verifyToken(token);
   if (!payload?.sub || payload.purpose === 'hod_reauth') {
@@ -183,8 +225,8 @@ function requireRole(...roles) {
 }
 
 function optionalAuth(req, _res, next) {
-  if (optionalPayloadOk(req)) {
-    const token = extractToken(req);
+  const token = extractToken(req) || parseCookieToken(req);
+  if (token) {
     const payload = verifyToken(token);
     if (payload?.sub && payload.purpose !== 'hod_reauth') {
       const user = getUserById(payload.sub);
@@ -356,8 +398,33 @@ app.post('/api/auth/login', async (req, res) => {
     const { identifier, email, password } = req.body || {};
     const loginKey = String(identifier || email || '').trim();
     if (!loginKey || !password) {
-      return res.status(400).json({ error: 'University Email or PRN and password are required.' });
+      return res.status(400).json({ error: 'Authorized email/username and password are required.' });
     }
+
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+    const attemptKey = `${loginKey.toLowerCase()}::${clientIp}`;
+    const attemptRow = db.prepare('SELECT * FROM login_attempts WHERE identifier_key = ?').get(attemptKey);
+    if (attemptRow?.locked_until && new Date(attemptRow.locked_until).getTime() > Date.now()) {
+      const waitMin = Math.max(1, Math.ceil((new Date(attemptRow.locked_until).getTime() - Date.now()) / 60000));
+      return res.status(429).json({
+        error: `Too many failed login attempts. Account temporarily locked for ${waitMin} minute(s).`,
+        code: 'LOGIN_LOCKED',
+      });
+    }
+
+    const recordFailedAttempt = () => {
+      const prev = attemptRow && (!attemptRow.locked_until || new Date(attemptRow.locked_until).getTime() <= Date.now())
+        ? Number(attemptRow.attempts || 0)
+        : 0;
+      const next = prev + 1;
+      const lockUntil = next >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+      db.prepare(
+        `INSERT INTO login_attempts (identifier_key, ip, attempts, locked_until, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(identifier_key) DO UPDATE SET ip=excluded.ip, attempts=excluded.attempts, locked_until=excluded.locked_until, updated_at=datetime('now')`
+      ).run(attemptKey, clientIp, next, lockUntil);
+      return { attempts: next, locked: Boolean(lockUntil) };
+    };
 
     const user = db
       .prepare(
@@ -369,8 +436,9 @@ app.post('/api/auth/login', async (req, res) => {
       .get(loginKey, loginKey);
 
     if (user && user.role === 'student') {
+      recordFailedAttempt();
       return res.status(403).json({
-        error: 'Permanent student login has been disabled. Please open the Events page to Register Now or use My Event Pass with Email OTP verification.',
+        error: 'Student accounts cannot access the Admin Dashboard. Students register directly on each event page without login.',
         code: 'STUDENT_LOGIN_DISABLED',
       });
     }
@@ -386,15 +454,14 @@ app.post('/api/auth/login', async (req, res) => {
       if (sbRes.ok) {
         authenticated = true;
         authProvider = 'supabase_auth';
-        // Reject non-staff Supabase users from accessing permanent staff login
         if (!user && !['admin', 'coordinator'].includes(sbRes.appRole || '')) {
           return res.status(403).json({
-            error: 'Permanent login is restricted to HOD, Admins, and Event Coordinators. Students must use Event-Wise Email OTP.',
-            code: 'STUDENT_LOGIN_DISABLED',
+            error: 'Access denied. Only authorized HOD, Admin, and Event Coordinator accounts can sign in.',
+            code: 'ROLE_FORBIDDEN',
           });
         }
       } else if (sbRes.reason === 'network_error') {
-        console.warn('Supabase Auth fallback notice:', sbRes.message);
+        console.warn('Supabase Auth unavailable:', sbRes.message);
       }
     }
 
@@ -405,21 +472,29 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     if (!authenticated || !user) {
-      return res.status(401).json({
-        error: 'Invalid staff credentials. Please check your official email and password.',
-        code: 'INVALID_CREDENTIALS',
+      const fail = recordFailedAttempt();
+      return res.status(fail.locked ? 429 : 401).json({
+        error: fail.locked
+          ? 'Too many failed login attempts. Access temporarily locked for 15 minutes.'
+          : `Invalid admin credentials. (${Math.max(0, 5 - fail.attempts)} attempt(s) remaining before temporary lockout.)`,
+        code: fail.locked ? 'LOGIN_LOCKED' : 'INVALID_CREDENTIALS',
       });
     }
     if (!user.is_active || user.activation_status === 'deactivated') {
       return res.status(403).json({
-        error: 'This staff account has been deactivated. Contact hodibtech@sanjivani.edu.in.',
+        error: 'This staff account has been deactivated. Contact the HOD Super Admin.',
         code: 'ACCOUNT_DEACTIVATED',
       });
     }
 
+    // Clear failed attempt tracker on successful login
+    db.prepare('DELETE FROM login_attempts WHERE identifier_key = ?').run(attemptKey);
     db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(user.id);
     const freshUser = getUserById(user.id);
     const token = signToken({ sub: freshUser.id, role: freshUser.role, tv: freshUser.token_version || 1 });
+    setSessionCookie(res, token);
+    recordAdminAudit(freshUser, 'admin_login', 'user', freshUser.id, `Signed in via ${authProvider} from ${clientIp}`);
+
     const coordCount = db
       .prepare('SELECT COUNT(*) as c FROM event_coordinators WHERE user_id = ?')
       .get(freshUser.id).c;
@@ -438,8 +513,22 @@ app.post('/api/auth/login', async (req, res) => {
     });
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ error: 'Authentication service encountered an error. Please try again.' });
+    res.status(500).json({ error: 'Authentication service encountered an error. Access denied.' });
   }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  try {
+    const token = extractToken(req) || parseCookieToken(req);
+    const payload = token ? verifyToken(token) : null;
+    if (payload?.sub) {
+      db.prepare('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(payload.sub);
+      const u = getUserById(payload.sub);
+      if (u) recordAdminAudit(u, 'admin_logout', 'user', u.id, 'Session invalidated on server logout.');
+    }
+  } catch { /* always clear cookie */ }
+  clearSessionCookie(res);
+  res.json({ success: true });
 });
 
 // ========================
@@ -989,14 +1078,14 @@ function requirePostEventSession(req, res, next) {
   next();
 }
 
-app.post('/api/registrations/direct', (req, res) => {
+app.post('/api/registrations/direct', async (req, res) => {
   const {
     event_id,
     full_name,
     prn_number,
     department = 'College of Engineering',
     branch,
-    email,
+    email = '',
     mobile,
     academic_year = '2026-27',
   } = req.body || {};
@@ -1028,15 +1117,14 @@ app.post('/api/registrations/direct', (req, res) => {
   if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
   if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
   if (!branch?.trim()) return res.status(400).json({ error: 'Branch is required.' });
-  if (!email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
-    return res.status(400).json({ error: 'Valid Email Address is required.' });
-  }
   if (!mobile?.trim() || !/^\d{10}$/.test(String(mobile).trim())) {
     return res.status(400).json({ error: 'Valid 10-digit Mobile Number is required.' });
   }
 
   const cleanPrn = String(prn_number).trim().toUpperCase();
-  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanEmail = email?.trim()
+    ? String(email).trim().toLowerCase()
+    : `${cleanPrn.toLowerCase()}@student.local`;
 
   const dup = db
     .prepare('SELECT id, registration_code, approval_status FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ?')
@@ -1053,8 +1141,8 @@ app.post('/api/registrations/direct', (req, res) => {
     .prepare(
       `INSERT INTO event_registrations (
         registration_code, event_id, full_name, prn_number, email, contact_number,
-        department, branch, academic_year, qr_token, registration_status, approval_status, attendance_status, pass_email_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'pending_approval', 'pending', 'pending')`
+        department, branch, academic_year, qr_token, registration_status, approval_status, attendance_status, pass_email_status, pass_sms_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'pending_approval', 'pending', 'pending', 'pending')`
     )
     .run(
       regCode, eventId, full_name.trim(), cleanPrn, cleanEmail, String(mobile).trim(),
@@ -1062,10 +1150,27 @@ app.post('/api/registrations/direct', (req, res) => {
       tempToken
     );
 
+  const newRegId = Number(ins.lastInsertRowid);
+  const cfg = getSmsGatewayConfig();
+  const adminSms = await notifyAdminSms({
+    eventId,
+    eventRegistrationId: newRegId,
+    toggleKey: 'new_registration',
+    notificationType: 'new_registration',
+    messageBody: renderSmsTemplate(cfg.templates.new_registration || DEFAULT_SMS_TEMPLATES.new_registration, {
+      STUDENT_NAME: full_name.trim(),
+      PRN: cleanPrn,
+      EVENT_NAME: event.title,
+      MOBILE: String(mobile).trim(),
+    }),
+  });
+
   res.status(201).json({
     success: true,
-    message: 'Registration submitted successfully! Your registration is waiting for admin approval.',
-    registration: db.prepare('SELECT id, registration_code, event_id, full_name, prn_number, email, department, branch, approval_status, attendance_status, created_at FROM event_registrations WHERE id = ?').get(Number(ins.lastInsertRowid)),
+    message: 'Registration submitted successfully. Waiting for admin approval.',
+    admin_sms_status: adminSms.status,
+    sms_configured: adminSms.configured,
+    registration: db.prepare('SELECT id, registration_code, event_id, full_name, prn_number, contact_number, department, branch, academic_year, approval_status, attendance_status, created_at FROM event_registrations WHERE id = ?').get(newRegId),
   });
 });
 
@@ -1113,20 +1218,22 @@ app.get('/api/admin/event-registrations', requireAuth, requireRole('admin'), (re
   res.json({ registrations: rows, summary });
 });
 
-app.post('/api/admin/event-registrations/:id/approve', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/admin/event-registrations/:id/approve', requireAuth, requireRole('admin', 'coordinator'), async (req, res) => {
   const id = Number(req.params.id);
   const reg = db
     .prepare('SELECT er.*, e.title as event_title, e.event_date, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
     .get(id);
   if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
+    return res.status(403).json({ error: 'You are not assigned to this event.' });
+  }
   if (reg.approval_status === 'approved' && reg.pass_id && reg.qr_token && !reg.qr_token.startsWith('PENDING-')) {
     return res.json({
       success: true,
       alreadyApproved: true,
       pass_id: reg.pass_id,
       qr_token: reg.qr_token,
-      pass_email_status: reg.pass_email_status,
-      simulated_email: true,
+      pass_sms_status: reg.pass_sms_status,
       registration: reg,
     });
   }
@@ -1137,42 +1244,70 @@ app.post('/api/admin/event-registrations/:id/approve', requireAuth, requireRole(
     : generateQrToken(reg.event_id, reg.id);
 
   const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const passLink = `${origin}/my-pass`;
+  const cfg = getSmsGatewayConfig();
+
+  // SMS-only notification to student mobile + admin 7720930334
+  const studentSms = await sendSms({
+    eventId: reg.event_id,
+    eventRegistrationId: reg.id,
+    recipientMobile: reg.contact_number,
+    recipientRole: 'student',
+    toggleKey: 'pass_generated',
+    notificationType: 'registration_approved_pass',
+    messageBody: renderSmsTemplate(cfg.templates.registration_approved || DEFAULT_SMS_TEMPLATES.registration_approved, {
+      STUDENT_NAME: reg.full_name,
+      EVENT_NAME: reg.event_title,
+      EVENT_DATE: reg.event_date,
+      VENUE: reg.venue,
+      PASS_ID: passId,
+      LINK: passLink,
+    }),
+  });
+  const adminSms = await notifyAdminSms({
+    eventId: reg.event_id,
+    eventRegistrationId: reg.id,
+    toggleKey: 'registration_decision',
+    notificationType: 'registration_approved_admin',
+    messageBody: `EventSphere Admin Alert: Approved ${reg.full_name} (${reg.prn_number}) for ${reg.event_title}. Pass ID: ${passId}. Student SMS: ${studentSms.status}.`,
+  });
+
   db.prepare(
     `UPDATE event_registrations
      SET approval_status = 'approved', registration_status = 'confirmed', pass_id = ?, qr_token = ?,
-         pass_email_status = 'sent', pass_email_attempts = pass_email_attempts + 1, pass_email_sent_at = ?,
+         pass_sms_status = ?, pass_sms_attempts = pass_sms_attempts + 1, pass_sms_sent_at = ?, pass_sms_error = ?,
          reviewed_by = ?, reviewed_at = ?, review_note = ?
      WHERE id = ?`
-  ).run(passId, qrToken, ts, req.user.id, ts, String(req.body?.note || 'Approved by admin.').trim(), id);
-
-  logEmailNotification({
-    eventId: reg.event_id,
-    regId: reg.id,
-    prn: reg.prn_number,
-    email: reg.email,
-    type: 'registration_approved_pass',
-    subject: `Your Event Pass – ${reg.event_title} | Sanjivani University`,
-    body: `Dear ${reg.full_name},\n\nYour registration for ${reg.event_title} (${reg.event_date} at ${reg.venue}) has been approved.\n\nPass ID: ${passId}\nPRN: ${reg.prn_number}\n\nRegards,\nEventSphere – Sanjivani University`,
-    status: 'sent',
-  });
+  ).run(
+    passId, qrToken,
+    studentSms.status, studentSms.status === 'sent' ? ts : null, studentSms.error || '',
+    req.user.id, ts, String(req.body?.note || 'Approved by admin.').trim(), id
+  );
+  recordAdminAudit(req.user, 'registration_approved', 'event_registration', id, `Approved ${reg.prn_number} for ${reg.event_title}, Pass ${passId}, SMS=${studentSms.status}`);
 
   res.json({
     success: true,
     pass_id: passId,
     qr_token: qrToken,
-    pass_email_status: 'sent',
-    simulated_email: true,
+    pass_sms_status: studentSms.status,
+    pass_sms_error: studentSms.error || '',
+    admin_sms_status: adminSms.status,
+    sms_configured: studentSms.configured,
     registration: db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(id),
   });
 });
 
-app.post('/api/admin/event-registrations/:id/reject', requireAuth, requireRole('admin'), (req, res) => {
+app.post('/api/admin/event-registrations/:id/reject', requireAuth, requireRole('admin', 'coordinator'), async (req, res) => {
   const id = Number(req.params.id);
   const note = String(req.body?.note || 'Registration rejected by administrator.').trim();
   const reg = db
     .prepare('SELECT er.*, e.title as event_title FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
     .get(id);
   if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
+    return res.status(403).json({ error: 'You are not assigned to this event.' });
+  }
 
   const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
   db.prepare(
@@ -1180,17 +1315,56 @@ app.post('/api/admin/event-registrations/:id/reject', requireAuth, requireRole('
      reviewed_by = ?, reviewed_at = ?, review_note = ? WHERE id = ?`
   ).run(req.user.id, ts, note, id);
 
-  logEmailNotification({
+  const cfg = getSmsGatewayConfig();
+  const smsRes = await sendSms({
     eventId: reg.event_id,
-    regId: reg.id,
-    prn: reg.prn_number,
-    email: reg.email,
-    type: 'registration_rejected',
-    subject: `Registration Update – ${reg.event_title} | Sanjivani University`,
-    body: `Dear ${reg.full_name},\n\nYour registration for ${reg.event_title} was not approved.\nReason: ${note}\n\nRegards,\nEventSphere – Sanjivani University`,
-    status: 'sent',
+    eventRegistrationId: reg.id,
+    recipientMobile: reg.contact_number,
+    recipientRole: 'student',
+    toggleKey: 'registration_decision',
+    notificationType: 'registration_rejected',
+    messageBody: renderSmsTemplate(cfg.templates.registration_rejected || DEFAULT_SMS_TEMPLATES.registration_rejected, {
+      STUDENT_NAME: reg.full_name,
+      EVENT_NAME: reg.event_title,
+      REASON: note,
+    }),
   });
-  res.json({ success: true });
+  recordAdminAudit(req.user, 'registration_rejected', 'event_registration', id, `Rejected ${reg.prn_number}: ${note} (SMS=${smsRes.status})`);
+  res.json({ success: true, sms_status: smsRes.status, sms_error: smsRes.error || '' });
+});
+
+app.post('/api/admin/event-registrations/:id/retry-sms', requireAuth, requireRole('admin', 'coordinator'), async (req, res) => {
+  const id = Number(req.params.id);
+  const reg = db
+    .prepare('SELECT er.*, e.title as event_title, e.event_date, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
+    .get(id);
+  if (!reg || reg.approval_status !== 'approved') return res.status(400).json({ error: 'Only approved registrations can resend pass SMS.' });
+  if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, reg.event_id)) {
+    return res.status(403).json({ error: 'You are not assigned to this event.' });
+  }
+  const cfg = getSmsGatewayConfig();
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const smsRes = await sendSms({
+    eventId: reg.event_id,
+    eventRegistrationId: reg.id,
+    recipientMobile: reg.contact_number,
+    recipientRole: 'student',
+    toggleKey: 'pass_generated',
+    notificationType: 'registration_approved_pass',
+    messageBody: renderSmsTemplate(cfg.templates.registration_approved || DEFAULT_SMS_TEMPLATES.registration_approved, {
+      STUDENT_NAME: reg.full_name,
+      EVENT_NAME: reg.event_title,
+      EVENT_DATE: reg.event_date,
+      VENUE: reg.venue,
+      PASS_ID: reg.pass_id,
+      LINK: `${origin}/my-pass`,
+    }),
+  });
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    'UPDATE event_registrations SET pass_sms_status = ?, pass_sms_attempts = pass_sms_attempts + 1, pass_sms_sent_at = ?, pass_sms_error = ? WHERE id = ?'
+  ).run(smsRes.status, smsRes.status === 'sent' ? ts : null, smsRes.error || '', id);
+  res.json({ success: smsRes.ok, pass_sms_status: smsRes.status, error: smsRes.error || '' });
 });
 
 app.post('/api/admin/event-registrations/:id/retry-email', requireAuth, requireRole('admin'), (req, res) => {
@@ -1258,14 +1432,18 @@ app.get('/api/post-event/my-events', requirePostEventSession, (req, res) => {
   res.json({ prn, registrations });
 });
 
-app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipationPhoto.single('photo'), (req, res) => {
+app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipationPhoto.single('photo'), async (req, res) => {
   const regId = Number(req.body?.event_registration_id);
   const reg = db
-    .prepare('SELECT * FROM event_registrations WHERE id = ? AND UPPER(prn_number) = ?')
+    .prepare('SELECT er.*, e.title as event_title, COALESCE(e.lifecycle_status, e.status) as event_status FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ? AND UPPER(er.prn_number) = ?')
     .get(regId, req.postEventPrn);
   if (!reg) {
     if (req.file) fs.unlink(req.file.path, () => {});
     return res.status(404).json({ error: 'Event registration not found for your PRN.' });
+  }
+  if (reg.event_status !== 'completed') {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(400).json({ error: 'Post-event feedback opens only after the event is marked Completed.' });
   }
   if (reg.approval_status !== 'approved' || reg.attendance_status !== 'present') {
     if (req.file) fs.unlink(req.file.path, () => {});
@@ -1303,9 +1481,23 @@ app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipatio
     ).run(reg.event_id, reg.id, rating, whatLearned, whatLiked, suggestions, comments, photoUrl);
   }
 
+  const cfg = getSmsGatewayConfig();
+  await notifyAdminSms({
+    eventId: reg.event_id,
+    eventRegistrationId: reg.id,
+    toggleKey: 'new_feedback',
+    notificationType: 'new_feedback',
+    messageBody: renderSmsTemplate(cfg.templates.new_feedback || DEFAULT_SMS_TEMPLATES.new_feedback, {
+      STUDENT_NAME: reg.full_name,
+      PRN: reg.prn_number,
+      EVENT_NAME: reg.event_title,
+      RATING: rating,
+    }),
+  });
+
   res.status(201).json({
     success: true,
-    message: 'Your feedback has been submitted successfully. Waiting for admin approval.',
+    message: 'Your feedback has been submitted. Waiting for admin approval.',
   });
 });
 
@@ -1356,7 +1548,7 @@ app.post('/api/admin/feedback/:id/review', requireAuth, requireRole('admin'), as
 
     const fb = db
       .prepare(
-        `SELECT ef.*, er.id as reg_id, er.full_name, er.prn_number, er.email, er.department, er.branch,
+        `SELECT ef.*, er.id as reg_id, er.full_name, er.prn_number, er.email, er.contact_number, er.department, er.branch,
                 er.attendance_status, e.title as event_title, e.event_date
          FROM event_feedback ef
          JOIN event_registrations er ON er.id = ef.event_registration_id
@@ -1367,9 +1559,24 @@ app.post('/api/admin/feedback/:id/review', requireAuth, requireRole('admin'), as
     if (!fb) return res.status(404).json({ error: 'Feedback submission not found.' });
 
     const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    const cfg = getSmsGatewayConfig();
     if (action === 'reopen') {
       db.prepare("UPDATE event_feedback SET status = 'resubmission_requested', review_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?")
         .run(review_note || 'Reopened by admin for updates.', req.user.id, ts, fbId);
+      await sendSms({
+        eventId: fb.event_id,
+        eventRegistrationId: fb.reg_id,
+        recipientMobile: fb.contact_number,
+        recipientRole: 'student',
+        toggleKey: 'feedback_decision',
+        notificationType: 'feedback_resubmission',
+        messageBody: renderSmsTemplate(cfg.templates.feedback_rejected || DEFAULT_SMS_TEMPLATES.feedback_rejected, {
+          STUDENT_NAME: fb.full_name,
+          EVENT_NAME: fb.event_title,
+          STATUS: 'Resubmission Requested',
+          REASON: review_note || 'Please update and resubmit your feedback.',
+        }),
+      });
       return res.json({ success: true, status: 'resubmission_requested' });
     }
 
@@ -1377,12 +1584,30 @@ app.post('/api/admin/feedback/:id/review', requireAuth, requireRole('admin'), as
       .run(action, review_note.trim(), req.user.id, ts, fbId);
 
     if (action !== 'approved') {
-      return res.json({ success: true, status: action });
+      const smsRes = await sendSms({
+        eventId: fb.event_id,
+        eventRegistrationId: fb.reg_id,
+        recipientMobile: fb.contact_number,
+        recipientRole: 'student',
+        toggleKey: 'feedback_decision',
+        notificationType: 'feedback_rejected',
+        messageBody: renderSmsTemplate(cfg.templates.feedback_rejected || DEFAULT_SMS_TEMPLATES.feedback_rejected, {
+          STUDENT_NAME: fb.full_name,
+          EVENT_NAME: fb.event_title,
+          STATUS: action.replace(/_/g, ' '),
+          REASON: review_note.trim() || 'Please review faculty remarks.',
+        }),
+      });
+      recordAdminAudit(req.user, `feedback_${action}`, 'event_feedback', fbId, `${fb.prn_number}: ${review_note}`);
+      return res.json({ success: true, status: action, sms_status: smsRes.status });
     }
 
     let issued = db
       .prepare('SELECT * FROM issued_certificates_v2 WHERE event_registration_id = ?')
       .get(fb.reg_id);
+
+    let studentSms = { status: 'pending', error: '', configured: cfg.configured };
+    let adminSms = { status: 'pending' };
 
     if (!issued) {
       let tpl = getTemplateForEvent(fb.event_id);
@@ -1407,38 +1632,59 @@ app.post('/api/admin/feedback/:id/review', requireAuth, requireRole('admin'), as
       const pdfBytes = await generateCertificatePdfBytes({ template: tpl, dataMap, verifyUrl });
       const filename = buildCertificateFilename(fb.full_name, fb.event_title);
       const pdfUrl = saveGeneratedPdf(filename, pdfBytes);
+      const downloadLink = `${origin}${pdfUrl}`;
+
+      studentSms = await sendSms({
+        eventId: fb.event_id,
+        eventRegistrationId: fb.reg_id,
+        recipientMobile: fb.contact_number,
+        recipientRole: 'student',
+        toggleKey: 'feedback_decision',
+        notificationType: 'certificate_generated_student',
+        messageBody: renderSmsTemplate(cfg.templates.feedback_approved || DEFAULT_SMS_TEMPLATES.feedback_approved, {
+          STUDENT_NAME: fb.full_name,
+          EVENT_NAME: fb.event_title,
+          CERT_ID: certCode,
+          LINK: downloadLink,
+        }),
+      });
+      adminSms = await notifyAdminSms({
+        eventId: fb.event_id,
+        eventRegistrationId: fb.reg_id,
+        toggleKey: 'certificate_generated',
+        notificationType: 'certificate_generated_admin',
+        messageBody: renderSmsTemplate(cfg.templates.certificate_generated || DEFAULT_SMS_TEMPLATES.certificate_generated, {
+          CERT_ID: certCode,
+          STUDENT_NAME: fb.full_name,
+          PRN: fb.prn_number,
+          EVENT_NAME: fb.event_title,
+        }),
+      });
 
       const ins = db
         .prepare(
           `INSERT INTO issued_certificates_v2 (
             certificate_code, event_id, event_registration_id, prn_number, student_name, email,
-            template_id, pdf_url, filename, email_status, email_attempts, email_sent_at, issued_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent', 1, ?, ?)`
+            template_id, pdf_url, filename, email_status, email_attempts, email_sent_at, email_error, issued_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
         )
-        .run(certCode, fb.event_id, fb.reg_id, fb.prn_number, fb.full_name, fb.email, tpl?.id || null, pdfUrl, filename, ts, req.user.id);
+        .run(
+          certCode, fb.event_id, fb.reg_id, fb.prn_number, fb.full_name, fb.email,
+          tpl?.id || null, pdfUrl, filename, studentSms.status,
+          studentSms.status === 'sent' ? ts : null, studentSms.error || '', req.user.id
+        );
       issued = db.prepare('SELECT * FROM issued_certificates_v2 WHERE id = ?').get(Number(ins.lastInsertRowid));
-
-      const subject = `Your Event Certificate – ${fb.event_title} | Sanjivani University`;
-      const body = `Dear ${fb.full_name},\n\nYour feedback for ${fb.event_title} has been reviewed and approved.\n\nThank you for participating in the event organized by Sanjivani University.\n\nYour personalized participation certificate has been generated successfully. Please find your certificate attached to this email.\n\nCertificate ID: ${certCode}\n\nRegards,\nEventSphere – Sanjivani University`;
-
-      logEmailNotification({
-        eventId: fb.event_id,
-        regId: fb.reg_id,
-        prn: fb.prn_number,
-        email: fb.email,
-        type: 'feedback_approved_certificate',
-        subject,
-        body,
-        attachmentUrl: pdfUrl,
-        status: 'sent',
-      });
+      recordAdminAudit(req.user, 'feedback_approved_cert_issued', 'issued_certificates_v2', issued.id, `Cert ${certCode} issued to ${fb.prn_number}, SMS=${studentSms.status}`);
     }
 
     res.json({
       success: true,
       status: 'approved',
       certificate: issued,
-      simulated_email: true,
+      sms_status: studentSms.status,
+      sms_error: studentSms.error || '',
+      admin_sms_status: adminSms.status,
+      sms_configured: studentSms.configured,
     });
   } catch (err) {
     console.error('Feedback review/auto-cert error:', err);
@@ -3003,6 +3249,8 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
     registration_deadline,
     max_participants,
     club_id,
+    coordinator_id,
+    rules = '',
     eligible_branches,
     eligible_semesters,
     accent_color,
@@ -3030,14 +3278,15 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
   }
   const lcStatus = LIFECYCLE_STATUSES.includes(status) ? status : 'published';
   const baseStatus = mapLifecycleToBaseStatus(lcStatus);
+  const coordIdNum = coordinator_id ? Number(coordinator_id) : null;
 
   const result = db
     .prepare(
       `INSERT INTO events (
         title, slug, category, description, venue, department, event_date, start_time, end_time,
-        registration_deadline, max_participants, club_id, eligible_branches, eligible_semesters,
+        registration_deadline, max_participants, club_id, coordinator_id, rules, eligible_branches, eligible_semesters,
         accent_color, banner_url, certificate_signatory_name, certificate_signatory_title, status, lifecycle_status, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       title.trim(),
@@ -3052,6 +3301,8 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
       deadline,
       cap,
       club_id ? Number(club_id) : null,
+      coordIdNum,
+      String(rules || '').trim(),
       JSON.stringify(Array.isArray(eligible_branches) ? eligible_branches : []),
       JSON.stringify(Array.isArray(eligible_semesters) ? eligible_semesters : []),
       accent_color || '#1B365D',
@@ -3062,7 +3313,15 @@ app.post('/api/admin/events', requireAuth, requireRole('admin'), (req, res) => {
       lcStatus,
       req.user.id
     );
-  const created = db.prepare('SELECT *, COALESCE(lifecycle_status, status) as status FROM events WHERE id = ?').get(Number(result.lastInsertRowid));
+  const newEvId = Number(result.lastInsertRowid);
+  if (coordIdNum) {
+    db.prepare(
+      `INSERT OR IGNORE INTO event_coordinators (event_id, user_id, assigned_role, can_scan_attendance, can_view_reports)
+       VALUES (?, ?, 'Primary Event Coordinator', 1, 1)`
+    ).run(newEvId, coordIdNum);
+  }
+  recordAdminAudit(req.user, 'event_created', 'event', newEvId, `Created "${title.trim()}" (${lcStatus})`);
+  const created = db.prepare('SELECT *, COALESCE(lifecycle_status, status) as status FROM events WHERE id = ?').get(newEvId);
   res.status(201).json({ event: created });
 });
 
@@ -3099,10 +3358,13 @@ app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res)
     : (existing.lifecycle_status || existing.status);
   const baseStatus = mapLifecycleToBaseStatus(lcStatus);
 
+  const nextCoordId = b.coordinator_id === '' || b.coordinator_id === null
+    ? null
+    : b.coordinator_id !== undefined ? Number(b.coordinator_id) : existing.coordinator_id;
   db.prepare(
     `UPDATE events SET
       title = ?, category = ?, description = ?, venue = ?, department = ?, event_date = ?, start_time = ?, end_time = ?,
-      registration_deadline = ?, max_participants = ?, club_id = ?, eligible_branches = ?, eligible_semesters = ?,
+      registration_deadline = ?, max_participants = ?, club_id = ?, coordinator_id = ?, rules = ?, eligible_branches = ?, eligible_semesters = ?,
       accent_color = ?, banner_url = ?, certificate_signatory_name = ?, certificate_signatory_title = ?, status = ?, lifecycle_status = ?
      WHERE id = ?`
   ).run(
@@ -3117,6 +3379,8 @@ app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res)
     nextDeadline,
     Math.floor(nextCap),
     b.club_id === '' || b.club_id === null ? null : b.club_id ? Number(b.club_id) : existing.club_id,
+    nextCoordId,
+    b.rules !== undefined ? String(b.rules || '').trim() : (existing.rules || ''),
     Array.isArray(b.eligible_branches) ? JSON.stringify(b.eligible_branches) : existing.eligible_branches,
     Array.isArray(b.eligible_semesters) ? JSON.stringify(b.eligible_semesters) : existing.eligible_semesters,
     b.accent_color ?? existing.accent_color,
@@ -3127,6 +3391,13 @@ app.patch('/api/admin/events/:id', requireAuth, requireRole('admin'), (req, res)
     lcStatus,
     id
   );
+  if (nextCoordId) {
+    db.prepare(
+      `INSERT OR IGNORE INTO event_coordinators (event_id, user_id, assigned_role, can_scan_attendance, can_view_reports)
+       VALUES (?, ?, 'Primary Event Coordinator', 1, 1)`
+    ).run(id, nextCoordId);
+  }
+  recordAdminAudit(req.user, 'event_updated', 'event', id, `Updated status=${lcStatus}`);
   res.json({ event: db.prepare('SELECT *, COALESCE(lifecycle_status, status) as status FROM events WHERE id = ?').get(id) });
 });
 
@@ -4163,6 +4434,109 @@ app.get('/api/studio/audit-logs', requireAuth, requireStudioAccess, (_req, res) 
        LIMIT 100`
     )
     .all();
+  res.json({ logs });
+});
+
+// ========================
+// SUPER ADMIN: SMS NOTIFICATION SETTINGS, LOGS & AUDIT
+// ========================
+app.get('/api/admin/sms-settings', requireAuth, requireHodSuperAdmin, (_req, res) => {
+  res.json({ settings: getSmsGatewayConfig() });
+});
+
+app.patch('/api/admin/sms-settings', requireAuth, requireHodSuperAdmin, (req, res) => {
+  const { admin_mobile, provider, sender_id, enabled_events, templates } = req.body || {};
+  const cleanMobile = String(admin_mobile || '7720930334').replace(/\D/g, '').slice(-10);
+  if (!/^\d{10}$/.test(cleanMobile)) {
+    return res.status(400).json({ error: 'Admin mobile number must be a valid 10-digit number.' });
+  }
+  const allowedProviders = ['auto', 'fast2sms', 'twilio', 'msg91', 'webhook', 'none'];
+  const cleanProvider = allowedProviders.includes(String(provider || '').toLowerCase())
+    ? String(provider).toLowerCase()
+    : 'auto';
+  const cleanSender = String(sender_id || 'EVTSPH').trim().toUpperCase().slice(0, 11);
+
+  db.prepare(
+    `UPDATE sms_settings
+     SET admin_mobile = ?, provider = ?, sender_id = ?, enabled_events = ?, templates = ?,
+         updated_at = datetime('now'), updated_by = ?
+     WHERE id = 1`
+  ).run(
+    cleanMobile,
+    cleanProvider,
+    cleanSender,
+    JSON.stringify(enabled_events && typeof enabled_events === 'object' ? enabled_events : {}),
+    JSON.stringify(templates && typeof templates === 'object' ? templates : {}),
+    req.user.id
+  );
+  recordAdminAudit(req.user, 'sms_settings_updated', 'sms_settings', 1, `admin_mobile=${cleanMobile}, provider=${cleanProvider}`);
+  res.json({ settings: getSmsGatewayConfig() });
+});
+
+app.get('/api/admin/sms-notifications', requireAuth, requireHodSuperAdmin, (req, res) => {
+  const { status, role } = req.query;
+  const where = ['1=1'];
+  const params = [];
+  if (status && status !== 'all') {
+    where.push('sn.status = ?');
+    params.push(String(status));
+  }
+  if (role && role !== 'all') {
+    where.push('sn.recipient_role = ?');
+    params.push(String(role));
+  }
+  const notifications = db
+    .prepare(
+      `SELECT sn.*, e.title as event_title
+       FROM sms_notifications sn
+       LEFT JOIN events e ON e.id = sn.event_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY sn.created_at DESC
+       LIMIT 150`
+    )
+    .all(...params);
+  const summary = {
+    total: db.prepare('SELECT COUNT(*) as c FROM sms_notifications').get().c,
+    pending: db.prepare("SELECT COUNT(*) as c FROM sms_notifications WHERE status = 'pending'").get().c,
+    sent: db.prepare("SELECT COUNT(*) as c FROM sms_notifications WHERE status IN ('sent','delivered')").get().c,
+    failed: db.prepare("SELECT COUNT(*) as c FROM sms_notifications WHERE status = 'failed'").get().c,
+  };
+  res.json({ notifications, summary, gateway: getSmsGatewayConfig() });
+});
+
+app.post('/api/admin/sms-notifications/:id/retry', requireAuth, requireHodSuperAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM sms_notifications WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: 'SMS log entry not found.' });
+  const result = await sendSms({
+    eventId: row.event_id,
+    eventRegistrationId: row.event_registration_id,
+    recipientMobile: row.recipient_mobile,
+    recipientRole: row.recipient_role,
+    notificationType: row.notification_type,
+    messageBody: row.message_body,
+    existingLogId: id,
+  });
+  res.json({ result });
+});
+
+app.post('/api/admin/sms-notifications/test', requireAuth, requireHodSuperAdmin, async (req, res) => {
+  const cfg = getSmsGatewayConfig();
+  const mobile = String(req.body?.mobile || cfg.admin_mobile).trim();
+  const result = await sendSms({
+    recipientMobile: mobile,
+    recipientRole: 'admin',
+    notificationType: 'gateway_test',
+    messageBody: `EventSphere SMS Test: Gateway check initiated by ${req.user.full_name} at ${new Date().toISOString().slice(0, 19).replace('T', ' ')}.`,
+  });
+  res.status(result.ok ? 200 : 503).json({
+    result,
+    error: result.ok ? undefined : (result.error || 'SMS gateway failed to send test message.'),
+  });
+});
+
+app.get('/api/admin/audit-logs', requireAuth, requireHodSuperAdmin, (_req, res) => {
+  const logs = db.prepare('SELECT * FROM admin_audit_logs ORDER BY created_at DESC LIMIT 120').all();
   res.json({ logs });
 });
 

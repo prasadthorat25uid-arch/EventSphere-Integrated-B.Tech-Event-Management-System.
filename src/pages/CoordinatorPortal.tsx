@@ -184,6 +184,34 @@ export const CoordinatorPortal: React.FC = () => {
       ) : (
       <>
 
+      {/* Attendance Summary KPIs */}
+      {roster.length >= 0 && (() => {
+        const total = roster.length;
+        const present = roster.filter((r) => r.attendance_status === 'present').length;
+        const absent = roster.filter((r) => r.attendance_status === 'absent').length;
+        const pct = total > 0 ? Math.round((present / total) * 100) : 0;
+        return (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="su-card p-4 border-l-4 border-l-[#1B365D]">
+              <p className="text-[11px] font-bold uppercase text-slate-500">Total Registered</p>
+              <p className="text-2xl font-extrabold text-[#1B365D] tabular-nums">{total}</p>
+            </div>
+            <div className="su-card p-4 border-l-4 border-l-emerald-600">
+              <p className="text-[11px] font-bold uppercase text-slate-500">Total Present</p>
+              <p className="text-2xl font-extrabold text-emerald-700 tabular-nums">{present}</p>
+            </div>
+            <div className="su-card p-4 border-l-4 border-l-rose-600">
+              <p className="text-[11px] font-bold uppercase text-slate-500">Total Absent</p>
+              <p className="text-2xl font-extrabold text-rose-700 tabular-nums">{absent}</p>
+            </div>
+            <div className="su-card p-4 border-l-4 border-l-[#D97706]">
+              <p className="text-[11px] font-bold uppercase text-slate-500">Attendance %</p>
+              <p className="text-2xl font-extrabold text-[#D97706] tabular-nums">{pct}%</p>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* QR Verification Box */}
       <div className="su-card p-6 border-l-4 border-l-[#1B365D] space-y-4">
         <form onSubmit={handleQrVerify} className="flex flex-col sm:flex-row gap-3">

@@ -56,6 +56,8 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
     registration_deadline: '2027-03-08',
     max_participants: 100,
     club_id: '',
+    coordinator_id: '',
+    rules: '',
     eligible_branches: branches.map((b) => b.code),
     eligible_semesters: [1, 2, 3, 4, 5, 6, 7, 8],
     accent_color: '#1B365D',
@@ -88,6 +90,8 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
       registration_deadline: ev.registration_deadline,
       max_participants: ev.max_participants,
       club_id: ev.club_id ? String(ev.club_id) : '',
+      coordinator_id: ev.coordinator_id ? String(ev.coordinator_id) : '',
+      rules: ev.rules || '',
       eligible_branches: ev.eligible_branches || [],
       eligible_semesters: ev.eligible_semesters || [],
       accent_color: ev.accent_color || '#1B365D',
@@ -461,6 +465,19 @@ export const EventsPanel: React.FC<EventsPanelProps> = ({
                 <option value="cancelled">Cancelled</option>
               </select>
             </div>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Primary Event Coordinator</label>
+            <select value={form.coordinator_id || ''} onChange={(e) => setForm({ ...form, coordinator_id: e.target.value })} className="su-input">
+              <option value="">None selected</option>
+              {users.filter((u) => u.role === 'coordinator' || u.role === 'admin').map((u) => (
+                <option key={u.id} value={u.id}>{u.full_name} ({u.role})</option>
+              ))}
+            </select>
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Event Rules & Guidelines</label>
+            <textarea rows={2} value={form.rules || ''} onChange={(e) => setForm({ ...form, rules: e.target.value })} placeholder="ID card mandatory, reporting time, team size rules…" className="su-input text-xs" />
           </div>
           <div className="sm:col-span-2">
             <label className="block text-xs font-semibold text-slate-700 mb-1.5">Eligible Branches</label>

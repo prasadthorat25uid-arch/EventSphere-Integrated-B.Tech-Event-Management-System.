@@ -35,7 +35,7 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
 
   let res: Response;
   try {
-    res = await fetch(path, { ...options, headers });
+    res = await fetch(path, { ...options, headers, credentials: 'include' });
   } catch {
     throw new ApiError('Unable to reach the EventSphere authentication server. Please check your internet connection and try again.', 0);
   }

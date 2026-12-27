@@ -34,8 +34,9 @@ export const RegistrationApprovalPanel: React.FC<{
 
   const approve = async (id: number) => {
     try {
-      const res = await api<{ pass_id: string }>(`/api/admin/event-registrations/${id}/approve`, { method: 'POST' });
-      toast('success', `Approved! Event Pass ${res.pass_id} generated and emailed.`);
+      const res = await api<{ pass_id: string; pass_sms_status?: string; pass_sms_error?: string }>(`/api/admin/event-registrations/${id}/approve`, { method: 'POST' });
+      const smsMsg = res.pass_sms_status === 'sent' ? 'SMS sent!' : `SMS status: ${res.pass_sms_status || 'failed'} (${res.pass_sms_error || 'gateway not configured'}).`;
+      toast(res.pass_sms_status === 'sent' ? 'success' : 'info', `Approved! Pass ${res.pass_id} generated. ${smsMsg}`);
       await load();
     } catch (e: any) {
       toast('error', e.message);
@@ -52,10 +53,14 @@ export const RegistrationApprovalPanel: React.FC<{
     await load();
   };
 
-  const retryEmail = async (id: number) => {
-    await api(`/api/admin/event-registrations/${id}/retry-email`, { method: 'POST' });
-    toast('success', 'Event pass email re-sent.');
-    await load();
+  const retrySms = async (id: number) => {
+    try {
+      const res = await api<{ success: boolean; pass_sms_status: string; error?: string }>(`/api/admin/event-registrations/${id}/retry-sms`, { method: 'POST' });
+      toast(res.success ? 'success' : 'error', res.success ? 'Event pass SMS re-sent.' : (res.error || 'SMS retry failed.'));
+      await load();
+    } catch (e: any) {
+      toast('error', e.message);
+    }
   };
 
   return (
@@ -120,7 +125,7 @@ export const RegistrationApprovalPanel: React.FC<{
                   {r.pass_id ? (
                     <div>
                       <span className="font-mono text-[11px] font-bold text-emerald-700">{r.pass_id}</span>
-                      <span className="block text-[10px] text-slate-500">Email: {r.pass_email_status}</span>
+                      <span className={`block text-[10px] ${r.pass_sms_status === 'failed' ? 'text-rose-600' : 'text-slate-500'}`}>SMS: {r.pass_sms_status || 'pending'}</span>
                     </div>
                   ) : (
                     <span className="text-slate-400">Not generated</span>
@@ -137,8 +142,8 @@ export const RegistrationApprovalPanel: React.FC<{
                       Reject
                     </button>
                   )}
-                  {r.approval_status === 'approved' && r.pass_email_status === 'failed' && (
-                    <button onClick={() => retryEmail(r.id)} className="rounded p-1.5 text-amber-700 hover:bg-amber-50" title="Retry Pass Email">
+                  {r.approval_status === 'approved' && r.pass_sms_status === 'failed' && (
+                    <button onClick={() => retrySms(r.id)} className="rounded p-1.5 text-amber-700 hover:bg-amber-50" title="Retry Pass SMS">
                       <RefreshCw className="w-4 h-4" />
                     </button>
                   )}
