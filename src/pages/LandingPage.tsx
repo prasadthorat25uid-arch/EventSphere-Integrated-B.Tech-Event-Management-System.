@@ -21,12 +21,16 @@ import {
   Network,
   Building2,
   Bus,
+  Edit3,
+  Trash2,
+  Plus,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../api';
 import type { EventItem } from '../types';
 import { INSTITUTION, UniversityLogo, SibsaLogo } from '../components/UniversityBrand';
 import { StatusBadge } from '../components/Ui';
+import { EventRegistrationOtpModal } from '../components/EventRegistrationOtpModal';
 
 const CATEGORY_ICONS: Record<string, React.ReactNode> = {
   'Technical Events': <Cpu className="w-5 h-5" />,
@@ -46,17 +50,73 @@ const CATEGORY_ICONS: Record<string, React.ReactNode> = {
 export const LandingPage: React.FC = () => {
   const { meta, user } = useAuth();
   const [events, setEvents] = useState<EventItem[]>([]);
+  const [homePosters, setHomePosters] = useState<any[]>([]);
+  const [siteSettings, setSiteSettings] = useState<any>(null);
+  const [registerEvent, setRegisterEvent] = useState<EventItem | null>(null);
+  const isAdmin = user?.role === 'admin';
+
+  const loadHome = () => {
+    api<{ events: EventItem[] }>('/api/events')
+      .then((d) => setEvents(d.events || []))
+      .catch(() => {});
+    api<{ posters: any[]; settings: any }>('/api/home-content')
+      .then((d) => {
+        setHomePosters(d.posters || []);
+        setSiteSettings(d.settings || null);
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
-    api<{ events: EventItem[] }>('/api/events?status=published')
-      .then((d) => setEvents(d.events.slice(0, 6)))
-      .catch(() => {});
+    loadHome();
+    const timer = window.setInterval(loadHome, 30000);
+    const onFocus = () => loadHome();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
   }, []);
 
-  const portalLink = user ? (user.role === 'admin' ? '/admin' : '/student') : '/login';
+  const handleAdminDeleteEvent = async (ev: EventItem) => {
+    if (!window.confirm(`Delete or archive "${ev.title}"?`)) return;
+    await api(`/api/admin/events/${ev.id}`, { method: 'DELETE' });
+    loadHome();
+  };
+
+  const handleAdminDeletePoster = async (id: number) => {
+    if (!window.confirm('Delete this poster from the Home Screen?')) return;
+    await api(`/api/admin/home-posters/${id}`, { method: 'DELETE' });
+    loadHome();
+  };
+
+  const portalLink = user ? (user.role === 'admin' ? '/admin' : '/coordinator') : '/admin/login';
 
   return (
     <div>
+      {/* Admin Live Edit Toolbar */}
+      {isAdmin && (
+        <div className="bg-amber-50 border-b border-amber-200 py-2 px-4">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-amber-950">Admin Live Edit Mode Active — you can edit/delete events &amp; posters directly.</span>
+            <div className="flex flex-wrap gap-2">
+              <Link to="/admin/home" className="rounded-lg bg-[#1B365D] text-white px-3 py-1.5 font-bold inline-flex items-center gap-1 hover:bg-[#132847]">
+                <Plus className="w-3.5 h-3.5" /> Add Home Poster / Edit Text
+              </Link>
+              <Link to="/admin/events" className="rounded-lg bg-amber-600 text-white px-3 py-1.5 font-bold inline-flex items-center gap-1 hover:bg-amber-700">
+                <Edit3 className="w-3.5 h-3.5" /> Manage All Events
+              </Link>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Optional Announcement Ribbon */}
+      {siteSettings?.announcement_text && (
+        <div className="bg-[#D97706] text-white text-xs font-bold text-center py-2 px-4">
+          {siteSettings.announcement_text}
+        </div>
+      )}
       {/* Institutional Hero */}
       <section className="relative bg-gradient-to-br from-[#102442] via-[#1B365D] to-[#264B7C] text-white overflow-hidden">
         <div
@@ -86,15 +146,13 @@ export const LandingPage: React.FC = () => {
 
               <div>
                 <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-[1.1]">
-                  EventSphere
+                  {siteSettings?.hero_title || 'EventSphere'}
                 </h1>
                 <p className="mt-3 text-lg sm:text-xl font-medium text-amber-200">
-                  Integrated B.Tech Event Management System
+                  {siteSettings?.hero_subtitle || 'Integrated B.Tech Event Management System'}
                 </p>
                 <p className="mt-4 text-sm sm:text-base text-slate-200 max-w-2xl leading-relaxed">
-                  {INSTITUTION.tagline} Seamlessly register for department hackathons, AI/ML workshops,
-                  coding contests, and seminars with instant QR entry passes, verified attendance,
-                  and digitally verifiable Sanjivani University certificates.
+                  {siteSettings?.hero_description || `${INSTITUTION.tagline} Seamlessly register for department hackathons, AI/ML workshops, coding contests, and seminars with instant QR entry passes, verified attendance, and digitally verifiable Sanjivani University certificates.`}
                 </p>
               </div>
 
@@ -190,64 +248,145 @@ export const LandingPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Upcoming Events Preview */}
+      {/* Admin-Managed Home Screen Posters Gallery */}
+      {homePosters.length > 0 && (
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-12">
+          <div className="flex items-end justify-between gap-4 mb-5">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-widest text-[#D97706]">Featured Spotlight</p>
+              <h2 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#1B365D]">Event Posters &amp; Highlights</h2>
+            </div>
+            {isAdmin && (
+              <Link to="/admin/home" className="su-btn-primary text-xs py-2">
+                <Plus className="w-4 h-4" /> Add / Edit Posters
+              </Link>
+            )}
+          </div>
+          <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {homePosters.map((p) => {
+              const linkedEvent = p.event_id ? events.find((e) => e.id === Number(p.event_id)) : null;
+              return (
+                <div key={p.id} className="su-card overflow-hidden flex flex-col">
+                  <img src={p.image_url} alt={p.title} className="h-56 w-full object-cover bg-slate-100" />
+                  <div className="p-4 flex-1 flex flex-col gap-2">
+                    <h3 className="font-bold text-base text-[#1B365D]">{p.title}</h3>
+                    {p.subtitle && <p className="text-xs text-slate-600 line-clamp-2">{p.subtitle}</p>}
+                    <div className="mt-auto pt-2 flex flex-wrap gap-2">
+                      {linkedEvent ? (
+                        <button onClick={() => setRegisterEvent(linkedEvent)} className="su-btn-primary text-xs py-1.5 flex-1">
+                          {p.cta_label || 'Register Now'} <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <Link to={p.cta_link || '/events'} className="su-btn-primary text-xs py-1.5 flex-1">
+                          {p.cta_label || 'Register Now'} <ArrowRight className="w-3.5 h-3.5" />
+                        </Link>
+                      )}
+                      {isAdmin && (
+                        <button onClick={() => handleAdminDeletePoster(p.id)} className="su-btn-secondary text-xs py-1.5 text-rose-700 border-rose-200" title="Delete Poster">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Upcoming Events Preview (ALL live published events with Posters + Direct Register!) */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14">
         <div className="flex flex-wrap items-end justify-between gap-4 mb-7">
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-[#D97706]">
-              Department Calendar
+              Live Department Events ({events.length})
             </p>
             <h2 className="mt-1 text-2xl sm:text-3xl font-extrabold text-[#1B365D]">
               Upcoming Integrated B.Tech Events
             </h2>
           </div>
-          <Link to="/events" className="su-btn-secondary text-xs">
-            View All 12 Categories
-            <ArrowRight className="w-4 h-4" />
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            {isAdmin && (
+              <Link to="/admin/events" className="su-btn-primary text-xs">
+                <Plus className="w-4 h-4" /> Post New Event
+              </Link>
+            )}
+            <Link to="/events" className="su-btn-secondary text-xs">
+              View All &amp; Filter
+              <ArrowRight className="w-4 h-4" />
+            </Link>
+          </div>
         </div>
 
         <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {events.map((ev) => (
-            <article key={ev.id} className="su-card overflow-hidden flex flex-col hover:shadow-md transition-shadow">
-              <div className="h-2" style={{ backgroundColor: ev.accent_color || '#1B365D' }} />
-              <div className="p-5 flex-1 flex flex-col">
-                <div className="flex items-start justify-between gap-2">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#D97706]">
-                    {ev.category}
-                  </span>
-                  <StatusBadge status={ev.status} label="Open" />
-                </div>
-                <h3 className="mt-2 text-lg font-bold text-slate-900 leading-snug">{ev.title}</h3>
-                <p className="mt-2 text-sm text-slate-600 line-clamp-2 flex-1">{ev.description}</p>
-
-                <div className="mt-4 pt-4 border-t border-slate-100 space-y-1.5 text-xs text-slate-600">
-                  <div className="flex items-center gap-2">
-                    <Clock className="w-3.5 h-3.5 text-[#1B365D] shrink-0" />
-                    <span>{ev.event_date} • {ev.start_time} – {ev.end_time}</span>
+          {events.map((ev) => {
+            const posterSrc = ev.poster_url || ev.banner_url;
+            const isFull = (ev.registered_count || 0) >= ev.max_participants;
+            const seatsLeft = Math.max(0, ev.max_participants - (ev.registered_count || 0));
+            const isOpen = ['published', 'registration_open'].includes(ev.status) && !isFull;
+            return (
+              <article key={ev.id} className="su-card overflow-hidden flex flex-col hover:shadow-md transition-shadow">
+                {posterSrc ? (
+                  <img src={posterSrc} alt={ev.title} className="h-44 w-full object-cover bg-slate-100" />
+                ) : (
+                  <div className="h-2.5" style={{ backgroundColor: ev.accent_color || '#1B365D' }} />
+                )}
+                <div className="p-5 flex-1 flex flex-col">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#D97706]">
+                      {ev.category}
+                    </span>
+                    <StatusBadge status={ev.status} label={ev.status === 'published' ? 'Open' : undefined} />
                   </div>
-                  <div className="flex items-center gap-2">
-                    <MapPin className="w-3.5 h-3.5 text-[#1B365D] shrink-0" />
-                    <span className="truncate">{ev.venue}</span>
+                  <h3 className="mt-2 text-lg font-bold text-slate-900 leading-snug">{ev.title}</h3>
+                  <p className="mt-2 text-sm text-slate-600 line-clamp-2 flex-1">{ev.description}</p>
+
+                  <div className="mt-4 pt-4 border-t border-slate-100 space-y-1.5 text-xs text-slate-600">
+                    <div className="flex items-center gap-2">
+                      <Clock className="w-3.5 h-3.5 text-[#1B365D] shrink-0" />
+                      <span>{ev.event_date} • {ev.start_time} – {ev.end_time}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <MapPin className="w-3.5 h-3.5 text-[#1B365D] shrink-0" />
+                      <span className="truncate">{ev.venue}</span>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                    <span className={`text-xs font-bold ${isFull ? 'text-rose-700' : 'text-emerald-700'}`}>
+                      {seatsLeft} seats left
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {isOpen ? (
+                        <button onClick={() => setRegisterEvent(ev)} className="su-btn-primary text-xs py-1.5 px-3">
+                          Register Now <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <Link to="/events" className="su-btn-secondary text-xs py-1.5 px-3">
+                          {isFull ? 'Full' : ev.status.replace(/_/g, ' ')}
+                        </Link>
+                      )}
+                      {isAdmin && (
+                        <>
+                          <Link to="/admin/events" className="rounded-lg p-1.5 text-[#1B365D] hover:bg-slate-100" title="Edit Event">
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </Link>
+                          <button onClick={() => handleAdminDeleteEvent(ev)} className="rounded-lg p-1.5 text-rose-700 hover:bg-rose-50" title="Delete/Archive Event">
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 </div>
-
-                <div className="mt-4 flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-slate-500">
-                    {ev.registered_count || 0} / {ev.max_participants} registered
-                  </span>
-                  <Link
-                    to={`/events?category=${encodeURIComponent(ev.category)}`}
-                    className="text-xs font-bold text-[#1B365D] hover:text-[#D97706] inline-flex items-center gap-1"
-                  >
-                    Details & Register <ArrowRight className="w-3.5 h-3.5" />
-                  </Link>
-                </div>
-              </div>
-            </article>
-          ))}
+              </article>
+            );
+          })}
         </div>
       </section>
+
+      <EventRegistrationOtpModal open={Boolean(registerEvent)} onClose={() => setRegisterEvent(null)} event={registerEvent} />
 
       {/* 12 Official Event Categories */}
       <section className="bg-white border-y border-slate-200 py-14">

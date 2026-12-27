@@ -20,6 +20,7 @@ const SUBDIRS = [
   'event-passes',
   'event-certificates',
   'event-feedback-photos',
+  'home-posters',
 ];
 for (const sub of SUBDIRS) {
   fs.mkdirSync(path.join(UPLOADS_DIR, sub), { recursive: true });
@@ -70,6 +71,7 @@ function makeUploader(subdir, allowedMap, maxBytes) {
 export const uploadProfilePhoto = makeUploader('profiles', IMAGE_MIME_MAP, 3 * 1024 * 1024);
 export const uploadParticipationPhoto = makeUploader('photos', POSTER_MIME_MAP, 5 * 1024 * 1024);
 export const uploadEventPoster = makeUploader('event-posters', POSTER_MIME_MAP, 5 * 1024 * 1024);
+export const uploadHomePoster = makeUploader('home-posters', IMAGE_MIME_MAP, 5 * 1024 * 1024);
 export const uploadFeedbackPhoto = makeUploader('event-feedback-photos', POSTER_MIME_MAP, 5 * 1024 * 1024);
 export const uploadCertificateFile = makeUploader('certificates', CERT_MIME_MAP, 10 * 1024 * 1024);
 export const uploadManualCertificatePdf = multer({

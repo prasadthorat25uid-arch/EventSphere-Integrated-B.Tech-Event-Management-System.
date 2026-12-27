@@ -429,6 +429,33 @@ export function initDatabase() {
       review_note TEXT,
       archived_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS home_posters (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL,
+      image_path TEXT NOT NULL DEFAULT '',
+      cta_label TEXT NOT NULL DEFAULT 'Register Now',
+      cta_link TEXT NOT NULL DEFAULT '/events',
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS site_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      hero_title TEXT NOT NULL DEFAULT 'EventSphere',
+      hero_subtitle TEXT NOT NULL DEFAULT 'Integrated B.Tech Event Management System',
+      hero_description TEXT NOT NULL DEFAULT 'Seamlessly register for department hackathons, AI/ML workshops, coding contests, and seminars with QR entry passes, verified attendance, and Sanjivani University certificates.',
+      announcement_text TEXT NOT NULL DEFAULT '',
+      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    INSERT OR IGNORE INTO site_settings (id) VALUES (1);
   `);
 
   // Safe idempotent migrations for coordinator permissions

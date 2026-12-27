@@ -29,6 +29,7 @@ import {
   uploadProfilePhoto,
   uploadParticipationPhoto,
   uploadEventPoster,
+  uploadHomePoster,
   uploadFeedbackPhoto,
   uploadManualCertificatePdf,
   uploadCertificateFile,
@@ -400,6 +401,119 @@ app.get('/api/health', (_req, res) => {
     supabaseAuthConfigured: sb.configured,
     supabaseServiceRoleConfigured: sb.hasServiceRole,
   });
+});
+
+// ========================
+// HOME SCREEN POSTERS & EDITABLE SITE CONTENT (CMS)
+// ========================
+app.get('/api/home-content', (_req, res) => {
+  const settings = db.prepare('SELECT * FROM site_settings WHERE id = 1').get() || {
+    hero_title: 'EventSphere',
+    hero_subtitle: 'Integrated B.Tech Event Management System',
+    hero_description: 'Seamlessly register for department hackathons, AI/ML workshops, coding contests, and seminars with QR entry passes, verified attendance, and Sanjivani University certificates.',
+    announcement_text: '',
+  };
+  const posters = db
+    .prepare('SELECT * FROM home_posters WHERE is_active = 1 ORDER BY sort_order ASC, id DESC')
+    .all();
+  res.json({ settings, posters });
+});
+
+app.get('/api/admin/home-posters', requireAuth, requireRole('admin'), (_req, res) => {
+  const posters = db.prepare('SELECT * FROM home_posters ORDER BY sort_order ASC, id DESC').all();
+  const settings = db.prepare('SELECT * FROM site_settings WHERE id = 1').get();
+  res.json({ posters, settings });
+});
+
+app.post('/api/admin/home-posters', requireAuth, requireRole('admin'), uploadHomePoster.single('poster'), (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  const subtitle = String(req.body?.subtitle || '').trim();
+  const ctaLabel = String(req.body?.cta_label || 'Register Now').trim();
+  const ctaLink = String(req.body?.cta_link || '/events').trim();
+  const eventId = req.body?.event_id ? Number(req.body.event_id) : null;
+  const sortOrder = Number(req.body?.sort_order) || 0;
+  const isActive = req.body?.is_active === 'false' || req.body?.is_active === false ? 0 : 1;
+
+  if (!title) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(400).json({ error: 'Poster title is required.' });
+  }
+  if (!req.file) {
+    return res.status(400).json({ error: 'Please upload a PNG, JPG, JPEG, or WebP poster image (max 5 MB).' });
+  }
+
+  const imagePath = `home-posters/${req.file.filename}`;
+  const imageUrl = `/api/files/home-posters/${req.file.filename}`;
+  const ins = db.prepare(
+    `INSERT INTO home_posters (title, subtitle, image_url, image_path, cta_label, cta_link, event_id, sort_order, is_active, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(title, subtitle, imageUrl, imagePath, ctaLabel, ctaLink, eventId, sortOrder, isActive, req.user.id);
+  const created = db.prepare('SELECT * FROM home_posters WHERE id = ?').get(Number(ins.lastInsertRowid));
+  recordAdminAudit(req.user, 'home_poster_created', 'home_posters', created.id, `Added "${title}"`);
+  res.status(201).json({ poster: created });
+});
+
+app.patch('/api/admin/home-posters/:id', requireAuth, requireRole('admin'), uploadHomePoster.single('poster'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM home_posters WHERE id = ?').get(id);
+  if (!existing) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(404).json({ error: 'Home poster not found.' });
+  }
+  const b = req.body || {};
+  const imageUrl = req.file ? `/api/files/home-posters/${req.file.filename}` : existing.image_url;
+  const imagePath = req.file ? `home-posters/${req.file.filename}` : existing.image_path;
+  const isActive = b.is_active !== undefined
+    ? (b.is_active === true || b.is_active === 'true' || b.is_active === 1 || b.is_active === '1' ? 1 : 0)
+    : existing.is_active;
+
+  db.prepare(
+    `UPDATE home_posters
+     SET title = ?, subtitle = ?, image_url = ?, image_path = ?, cta_label = ?, cta_link = ?,
+         event_id = ?, sort_order = ?, is_active = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    b.title !== undefined ? String(b.title).trim() : existing.title,
+    b.subtitle !== undefined ? String(b.subtitle).trim() : existing.subtitle,
+    imageUrl,
+    imagePath,
+    b.cta_label !== undefined ? String(b.cta_label).trim() : existing.cta_label,
+    b.cta_link !== undefined ? String(b.cta_link).trim() : existing.cta_link,
+    b.event_id === '' || b.event_id === null ? null : b.event_id !== undefined ? Number(b.event_id) : existing.event_id,
+    b.sort_order !== undefined ? Number(b.sort_order) : existing.sort_order,
+    isActive,
+    id
+  );
+  recordAdminAudit(req.user, 'home_poster_updated', 'home_posters', id, `Updated poster "${b.title ?? existing.title}"`);
+  res.json({ poster: db.prepare('SELECT * FROM home_posters WHERE id = ?').get(id) });
+});
+
+app.delete('/api/admin/home-posters/:id', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM home_posters WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Home poster not found.' });
+  db.prepare('DELETE FROM home_posters WHERE id = ?').run(id);
+  recordAdminAudit(req.user, 'home_poster_deleted', 'home_posters', id, `Deleted poster "${existing.title}"`);
+  res.json({ success: true });
+});
+
+app.patch('/api/admin/site-settings', requireAuth, requireRole('admin'), (req, res) => {
+  const b = req.body || {};
+  const existing = db.prepare('SELECT * FROM site_settings WHERE id = 1').get() || {};
+  db.prepare(
+    `UPDATE site_settings
+     SET hero_title = ?, hero_subtitle = ?, hero_description = ?, announcement_text = ?,
+         updated_by = ?, updated_at = datetime('now')
+     WHERE id = 1`
+  ).run(
+    b.hero_title !== undefined ? String(b.hero_title).trim() : (existing.hero_title || 'EventSphere'),
+    b.hero_subtitle !== undefined ? String(b.hero_subtitle).trim() : (existing.hero_subtitle || ''),
+    b.hero_description !== undefined ? String(b.hero_description).trim() : (existing.hero_description || ''),
+    b.announcement_text !== undefined ? String(b.announcement_text).trim() : (existing.announcement_text || ''),
+    req.user.id
+  );
+  recordAdminAudit(req.user, 'site_settings_updated', 'site_settings', 1, 'Updated Home screen text');
+  res.json({ settings: db.prepare('SELECT * FROM site_settings WHERE id = 1').get() });
 });
 
 app.get('/api/meta', (_req, res) => {

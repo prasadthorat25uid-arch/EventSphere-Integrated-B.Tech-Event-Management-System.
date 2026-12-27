@@ -75,6 +75,7 @@ export const App: React.FC = () => (
           <Route path="/admin/feedback" element={<RequireAuth roles={['admin', 'coordinator']}><AdminDashboard initialTab="post_event" /></RequireAuth>} />
           <Route path="/admin/certificates" element={<RequireAuth roles={['admin']}><AdminDashboard initialTab="certificates" /></RequireAuth>} />
           <Route path="/admin/notifications" element={<RequireAuth roles={['admin']}><AdminDashboard initialTab="notifications" /></RequireAuth>} />
+          <Route path="/admin/home" element={<RequireAuth roles={['admin']}><AdminDashboard initialTab="home" /></RequireAuth>} />
           <Route path="/admin/settings" element={<RequireAuth roles={['admin']}><AdminDashboard initialTab="accounts" /></RequireAuth>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

@@ -31,10 +31,12 @@ import { RegistrationApprovalPanel } from './admin/RegistrationApprovalPanel';
 import { SmsSettingsPanel } from './admin/SmsSettingsPanel';
 import { CertificateDesignStudio } from './admin/CertificateDesignStudio';
 import { ManualCertificatesPanel } from './admin/ManualCertificatesPanel';
+import { HomeScreenCmsPanel } from './admin/HomeScreenCmsPanel';
 import { CoordinatorPortal } from './CoordinatorPortal';
 
 export type AdminTab =
   | 'analytics'
+  | 'home'
   | 'events'
   | 'registrations'
   | 'attendance'
@@ -49,6 +51,7 @@ export type AdminTab =
 
 const TAB_ROUTES: Partial<Record<AdminTab, string>> = {
   analytics: '/admin',
+  home: '/admin/home',
   events: '/admin/events',
   registrations: '/admin/registrations',
   attendance: '/admin/attendance',
@@ -115,6 +118,7 @@ export const AdminDashboard: React.FC<{ initialTab?: AdminTab }> = ({ initialTab
 
   const allNavItems: { key: AdminTab; label: string; icon: React.ReactNode; badge?: number; adminOnly?: boolean; hodOnly?: boolean }[] = [
     { key: 'analytics', label: 'Dashboard', icon: <BarChart3 className="w-4 h-4" /> },
+    { key: 'home', label: 'Home & Posters', icon: <Building2 className="w-4 h-4" />, adminOnly: true },
     { key: 'events', label: 'Events', icon: <CalendarDays className="w-4 h-4" />, badge: events.length },
     { key: 'registrations', label: 'Registrations', icon: <Users className="w-4 h-4" /> },
     { key: 'attendance', label: 'Attendance (QR)', icon: <QrCode className="w-4 h-4" /> },
@@ -204,6 +208,7 @@ export const AdminDashboard: React.FC<{ initialTab?: AdminTab }> = ({ initialTab
           ) : (
             <>
               {tab === 'analytics' && isAdmin && <AnalyticsPanel analytics={analytics} onJump={(k) => selectTab(k as AdminTab)} />}
+              {tab === 'home' && isAdmin && <HomeScreenCmsPanel events={events} toast={toast} />}
               {tab === 'analytics' && !isAdmin && (
                 <div className="su-card p-6 text-sm text-slate-700">
                   Welcome, <strong>{user?.full_name}</strong>. Use the sidebar to manage registrations, attendance, and feedback for your assigned events.
