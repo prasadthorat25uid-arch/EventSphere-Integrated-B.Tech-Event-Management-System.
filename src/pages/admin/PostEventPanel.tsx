@@ -1,18 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Upload,
-  Send,
+  CheckCircle2,
+  XCircle,
+  RotateCcw,
   RefreshCw,
   Eye,
-  FileUp,
-  CheckCircle2,
-  AlertCircle,
-  Clock,
+  Award,
   Mail,
+  MessageSquare,
+  ExternalLink,
+  Bell,
 } from 'lucide-react';
 import { api } from '../../api';
 import type { EventItem } from '../../types';
-import { StatusBadge, StatCard, EmptyState } from '../../components/Ui';
+import { StatusBadge, StatCard, EmptyState, Modal } from '../../components/Ui';
 
 interface Props {
   events: EventItem[];
@@ -27,17 +28,22 @@ export const PostEventPanel: React.FC<Props> = ({ events, onRefreshEvents, toast
   const [selectedEventId, setSelectedEventId] = useState<string>(completedFirst[0]?.id ? String(completedFirst[0].id) : '');
   const [data, setData] = useState<{ event: any; summary: any; students: any[] } | null>(null);
   const [loading, setLoading] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewTitle, setPreviewTitle] = useState('');
-  const [bulkReport, setBulkReport] = useState<any>(null);
+  const [reviewTarget, setReviewTarget] = useState<any>(null);
+  const [reviewNote, setReviewNote] = useState('');
+  const [emailHistory, setEmailHistory] = useState<any[]>([]);
+  const [showEmails, setShowEmails] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const loadPostEvent = useCallback(async (evId: string) => {
+  const load = useCallback(async (evId: string) => {
     if (!evId) return;
     setLoading(true);
     try {
-      const res = await api(`/api/admin/post-event/${evId}`);
-      setData(res);
+      const [pe, em] = await Promise.all([
+        api(`/api/admin/post-event-v2/${evId}`),
+        api<{ notifications: any[] }>('/api/admin/email-notifications'),
+      ]);
+      setData(pe);
+      setEmailHistory(em.notifications);
     } catch (e: any) {
       toast('error', e.message || 'Failed to load post-event records.');
     } finally {
@@ -46,98 +52,46 @@ export const PostEventPanel: React.FC<Props> = ({ events, onRefreshEvents, toast
   }, [toast]);
 
   useEffect(() => {
-    if (selectedEventId) loadPostEvent(selectedEventId);
-  }, [selectedEventId, loadPostEvent]);
+    if (selectedEventId) load(selectedEventId);
+  }, [selectedEventId, load]);
 
   const markCompleted = async () => {
-    if (!selectedEventId) return;
-    try {
-      await api(`/api/admin/events/${selectedEventId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: 'completed' }),
-      });
-      toast('success', 'Event marked as Completed. Post-Event Management is active.');
-      await onRefreshEvents();
-      await loadPostEvent(selectedEventId);
-    } catch (e: any) {
-      toast('error', e.message);
-    }
+    await api(`/api/admin/events/${selectedEventId}`, { method: 'PATCH', body: JSON.stringify({ status: 'completed' }) });
+    toast('success', 'Event marked Completed.');
+    await onRefreshEvents();
+    await load(selectedEventId);
   };
 
-  const uploadSingle = async (prn: string, file: File) => {
-    const fd = new FormData();
-    fd.append('prn_number', prn);
-    fd.append('file', file);
-    try {
-      const res = await api(`/api/admin/post-event/${selectedEventId}/certificates/upload`, {
-        method: 'POST',
-        body: fd,
-      });
-      toast('success', `${res.replaced ? 'Replaced' : 'Uploaded'} original PDF for ${prn}.`);
-      await loadPostEvent(selectedEventId);
-    } catch (e: any) {
-      toast('error', e.message || 'Upload failed.');
-    }
-  };
-
-  const uploadBulk = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleReview = async (fbId: number, action: 'approved' | 'rejected' | 'resubmission_requested' | 'reopen') => {
     setBusy(true);
-    setBulkReport(null);
-    const fd = new FormData();
-    Array.from(files).forEach((f) => fd.append('files', f));
     try {
-      const res = await api(`/api/admin/post-event/${selectedEventId}/certificates/bulk-upload`, {
+      const res = await api(`/api/admin/feedback/${fbId}/review`, {
         method: 'POST',
-        body: fd,
+        body: JSON.stringify({ action, review_note: reviewNote }),
       });
-      setBulkReport(res);
-      toast('success', `Matched ${res.matchedCount} PDF(s); ${res.unmatchedCount} unmatched.`);
-      await loadPostEvent(selectedEventId);
+      if (action === 'approved') {
+        toast('success', `Feedback approved! Personalized PDF certificate ${res.certificate?.certificate_code || ''} generated & emailed.`);
+      } else {
+        toast('info', `Feedback updated to ${action.replace(/_/g, ' ')}.`);
+      }
+      setReviewTarget(null);
+      setReviewNote('');
+      await load(selectedEventId);
     } catch (e: any) {
-      toast('error', e.message);
+      toast('error', e.message || 'Review failed.');
     } finally {
       setBusy(false);
     }
   };
 
-  const deliverSingle = async (certId: number) => {
-    try {
-      await api(`/api/admin/post-event/certificates/${certId}/deliver`, { method: 'POST' });
-      toast('success', 'Original certificate PDF delivered to registered student email.');
-      await loadPostEvent(selectedEventId);
-    } catch (e: any) {
-      toast('error', e.message);
-    }
-  };
-
-  const retryFailed = async (certId: number) => {
-    try {
-      await api(`/api/admin/post-event/certificates/${certId}/retry`, { method: 'POST' });
-      toast('success', 'Retry succeeded — certificate delivered.');
-      await loadPostEvent(selectedEventId);
-    } catch (e: any) {
-      toast('error', e.message);
-    }
-  };
-
-  const deliverBulk = async () => {
-    setBusy(true);
-    try {
-      const res = await api<{ deliveredCount: number }>(`/api/admin/post-event/${selectedEventId}/certificates/deliver-bulk`, {
-        method: 'POST',
-      });
-      toast('success', `Delivered ${res.deliveredCount} pending/failed certificate(s).`);
-      await loadPostEvent(selectedEventId);
-    } catch (e: any) {
-      toast('error', e.message);
-    } finally {
-      setBusy(false);
-    }
+  const retryCertEmail = async (issuedId: number) => {
+    await api(`/api/admin/issued-certificates/${issuedId}/retry-email`, { method: 'POST' });
+    toast('success', 'Certificate email re-sent.');
+    await load(selectedEventId);
   };
 
   if (events.length === 0) {
-    return <EmptyState icon={<Mail className="w-8 h-8" />} title="No events available" description="Create and complete an event to manage manual certificate uploads and delivery." />;
+    return <EmptyState icon={<Award className="w-8 h-8" />} title="No events available" description="Create and complete an event to review feedback and issue personalized certificates." />;
   }
 
   return (
@@ -145,12 +99,12 @@ export const PostEventPanel: React.FC<Props> = ({ events, onRefreshEvents, toast
       <div className="su-card p-5 border-l-4 border-l-[#1B365D] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1 flex-1">
           <p className="text-[11px] font-bold uppercase tracking-widest text-[#D97706]">
-            Post-Event Management • Original Manual PDF Upload & Email Delivery
+            Post-Event Management • Feedback Review & Automatic Personalized Certificate PDF
           </p>
           <p className="text-xs text-slate-600">
-            Uploaded certificate PDFs are preserved <strong>exactly as provided</strong> (never redesigned or regenerated). Only <strong>Present</strong> students are eligible.
+            Approving a student&apos;s feedback automatically generates their personalized PDF certificate (using their real registered name & PRN + QR verification code) and emails it. Optional photos never block approval.
           </p>
-          <select value={selectedEventId} onChange={(e) => { setSelectedEventId(e.target.value); setBulkReport(null); }} className="su-input text-xs max-w-xl mt-2">
+          <select value={selectedEventId} onChange={(e) => setSelectedEventId(e.target.value)} className="su-input text-xs max-w-xl mt-2">
             {completedFirst.map((ev) => (
               <option key={ev.id} value={ev.id}>
                 [{ev.status.toUpperCase()}] {ev.title} ({ev.event_date})
@@ -161,118 +115,119 @@ export const PostEventPanel: React.FC<Props> = ({ events, onRefreshEvents, toast
         <div className="flex flex-wrap gap-2 shrink-0">
           {data?.event?.status !== 'completed' && (
             <button onClick={markCompleted} className="su-btn-secondary text-xs py-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-700" /> Mark Event Completed
+              <CheckCircle2 className="w-4 h-4 text-emerald-700" /> Mark Completed
             </button>
           )}
-          <label className="su-btn-primary text-xs py-2 cursor-pointer">
-            <FileUp className="w-4 h-4" /> Bulk Upload PDFs (Match by PRN)
-            <input type="file" multiple accept="application/pdf" className="hidden" onChange={(e) => uploadBulk(e.target.files)} />
-          </label>
-          <button onClick={deliverBulk} disabled={busy} className="su-btn-accent text-xs py-2">
-            <Send className="w-4 h-4" /> Send All Pending Emails
+          <button onClick={() => setShowEmails((v) => !v)} className="su-btn-primary text-xs py-2">
+            <Bell className="w-4 h-4" /> Email History ({emailHistory.length})
           </button>
         </div>
       </div>
 
-      {bulkReport && (
-        <div className="su-card p-4 text-xs space-y-2 border-l-4 border-l-[#D97706]">
-          <p className="font-bold text-[#1B365D]">
-            Bulk Match Report: {bulkReport.matchedCount} matched, {bulkReport.unmatchedCount} unmatched
-          </p>
-          {bulkReport.unmatched?.length > 0 && (
-            <div className="bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-rose-800 space-y-1">
-              {bulkReport.unmatched.map((u: any, i: number) => (
-                <p key={i}>• <strong>{u.filename}</strong>: {u.reason}</p>
-              ))}
-            </div>
-          )}
+      {showEmails && (
+        <div className="su-card p-5 space-y-3">
+          <h3 className="text-sm font-bold text-[#1B365D]">Notification & Certificate Email Delivery History</h3>
+          <div className="max-h-56 overflow-y-auto overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 uppercase font-bold text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-3 py-2">Time</th>
+                  <th className="px-3 py-2">Recipient</th>
+                  <th className="px-3 py-2">Subject</th>
+                  <th className="px-3 py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {emailHistory.map((n) => (
+                  <tr key={n.id}>
+                    <td className="px-3 py-2 whitespace-nowrap">{n.sent_at || n.created_at}</td>
+                    <td className="px-3 py-2">{n.recipient_email} <span className="font-mono text-[10px] text-slate-400">({n.prn_number})</span></td>
+                    <td className="px-3 py-2 font-medium text-slate-800">{n.subject}</td>
+                    <td className="px-3 py-2"><StatusBadge status={n.status === 'sent' ? 'approved' : n.status === 'failed' ? 'rejected' : 'pending'} label={n.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
       {data && (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <StatCard label="Present / Registered" value={`${data.summary.presentCount} / ${data.summary.totalRegistered}`} sublabel={`${data.summary.absentCount} absent • ${data.summary.pendingAttendance} pending`} icon={<CheckCircle2 className="w-5 h-5" />} accent="emerald" />
-            <StatCard label="Feedback Submitted" value={data.summary.feedbackSubmitted} sublabel="Event feedback entries" icon={<Clock className="w-5 h-5" />} accent="indigo" />
-            <StatCard label="Pending Cert Uploads" value={data.summary.certsPendingUpload} sublabel={`${data.summary.certsUploaded} PDFs uploaded`} icon={<Upload className="w-5 h-5" />} accent="gold" />
-            <StatCard label="Certificates Delivered" value={data.summary.certsSent} sublabel={`${data.summary.certsFailed} failed`} icon={<Mail className="w-5 h-5" />} accent="navy" />
+            <StatCard label="Present / Absent" value={`${data.summary.present} / ${data.summary.absent}`} sublabel={`${data.summary.totalRegistered} total registered`} icon={<CheckCircle2 className="w-5 h-5" />} accent="emerald" />
+            <StatCard label="Feedback Submitted" value={data.summary.feedbackSubmitted} sublabel={`${data.summary.feedbackPending} pending review`} icon={<MessageSquare className="w-5 h-5" />} accent="indigo" />
+            <StatCard label="Approved / Photos" value={`${data.summary.feedbackApproved} / ${data.summary.photosUploaded}`} sublabel={`${data.summary.feedbackRejected} rejected`} icon={<Eye className="w-5 h-5" />} accent="gold" />
+            <StatCard label="Certificates Sent" value={data.summary.certsSent} sublabel={`${data.summary.certsGenerated} generated • ${data.summary.certsFailed} failed`} icon={<Mail className="w-5 h-5" />} accent="navy" />
           </div>
 
           <div className="su-card overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-50 uppercase font-bold text-slate-500 border-b border-slate-200">
                 <tr>
-                  <th className="px-4 py-3">Student & Email</th>
-                  <th className="px-3 py-3">PRN</th>
+                  <th className="px-4 py-3">Student & PRN</th>
                   <th className="px-3 py-3">Attendance</th>
                   <th className="px-3 py-3">Feedback</th>
-                  <th className="px-3 py-3">Certificate PDF</th>
-                  <th className="px-3 py-3">Delivery</th>
+                  <th className="px-3 py-3">Optional Photo</th>
+                  <th className="px-3 py-3">Certificate Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading ? (
-                  <tr><td colSpan={7} className="p-6 text-center text-slate-500">Loading post-event roster…</td></tr>
-                ) : data.students.length === 0 ? (
-                  <tr><td colSpan={7} className="p-6 text-center text-slate-500">No students registered for this event yet.</td></tr>
+                  <tr><td colSpan={6} className="p-6 text-center text-slate-500">Loading post-event records…</td></tr>
                 ) : (
                   data.students.map((st) => {
-                    const isEligible = st.attendance_status === 'present';
-                    const isSent = st.manual_cert_delivery === 'sent';
+                    const certLabel = st.cert_pdf_url
+                      ? st.cert_email_status === 'sent'
+                        ? 'Email Sent'
+                        : st.cert_email_status === 'failed'
+                          ? 'Email Failed'
+                          : 'Generated'
+                      : st.feedback_status === 'approved'
+                        ? 'Pending Generation'
+                        : 'Not Eligible';
                     return (
                       <tr key={st.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-3">
                           <p className="font-bold text-slate-900">{st.full_name}</p>
-                          <p className="text-[11px] text-slate-500">{st.email}</p>
+                          <p className="text-[11px] font-mono text-[#1B365D]">{st.prn_number}</p>
                         </td>
-                        <td className="px-3 py-3 font-mono font-bold text-[#1B365D]">{st.prn_number}</td>
-                        <td className="px-3 py-3"><StatusBadge status={st.attendance_status} /></td>
+                        <td className="px-3 py-3"><StatusBadge status={st.attendance_status} label={st.attendance_status === 'pending' ? 'Registered' : st.attendance_status} /></td>
                         <td className="px-3 py-3">
-                          {st.feedback_rating ? (
-                            <span className="font-semibold text-amber-700">{st.feedback_rating}/5 ★</span>
+                          <StatusBadge
+                            status={st.feedback_status === 'approved' ? 'approved' : st.feedback_status === 'rejected' ? 'rejected' : st.feedback_status ? 'pending' : 'draft'}
+                            label={(st.feedback_status || 'Not Submitted').replace(/_/g, ' ')}
+                          />
+                          {st.rating && <span className="block text-[10px] font-semibold text-amber-700 mt-0.5">{st.rating}/5 ★</span>}
+                        </td>
+                        <td className="px-3 py-3">
+                          {st.photo_url ? (
+                            <a href={st.photo_url} target="_blank" rel="noreferrer" className="text-[#1B365D] font-semibold hover:underline">View Photo</a>
                           ) : (
-                            <span className="text-slate-400">Pending</span>
+                            <span className="text-slate-400">None (optional)</span>
                           )}
                         </td>
                         <td className="px-3 py-3">
-                          {st.manual_cert_id ? (
-                            <span className="font-mono text-[11px] text-emerald-700">{st.manual_cert_filename}</span>
-                          ) : (
-                            <span className="text-slate-400">{isEligible ? 'Awaiting upload' : 'Ineligible'}</span>
-                          )}
-                        </td>
-                        <td className="px-3 py-3">
-                          {st.manual_cert_delivery ? (
-                            <div>
-                              <StatusBadge status={st.manual_cert_delivery === 'sent' ? 'approved' : st.manual_cert_delivery === 'failed' ? 'rejected' : 'pending'} label={st.manual_cert_delivery} />
-                              {st.manual_cert_delivered_at && (
-                                <span className="block text-[10px] text-slate-400 mt-0.5">{st.manual_cert_delivered_at}</span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
+                          <StatusBadge status={certLabel === 'Email Sent' || certLabel === 'Generated' ? 'approved' : certLabel === 'Email Failed' ? 'rejected' : 'draft'} label={certLabel} />
+                          {st.certificate_code && <span className="block font-mono text-[10px] text-slate-500 mt-0.5">{st.certificate_code}</span>}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">
-                          {isEligible && !isSent && (
-                            <label className="inline-flex rounded p-1.5 text-[#1B365D] hover:bg-blue-50 cursor-pointer" title={st.manual_cert_id ? 'Replace PDF (before delivery)' : 'Upload Original PDF'}>
-                              <Upload className="w-4 h-4" />
-                              <input type="file" accept="application/pdf" className="hidden" onChange={(e) => e.target.files?.[0] && uploadSingle(st.prn_number, e.target.files[0])} />
-                            </label>
-                          )}
-                          {st.manual_cert_url && (
-                            <button onClick={() => { setPreviewUrl(st.manual_cert_url); setPreviewTitle(`${st.full_name} (${st.prn_number})`); }} className="rounded p-1.5 text-slate-700 hover:bg-slate-100" title="Preview Original PDF">
-                              <Eye className="w-4 h-4" />
+                          {st.feedback_id && (
+                            <button
+                              onClick={() => { setReviewTarget(st); setReviewNote(st.feedback_review_note || ''); }}
+                              className="rounded px-2 py-1 text-[10px] font-bold bg-[#1B365D]/10 text-[#1B365D] hover:bg-[#1B365D]/20"
+                            >
+                              <Eye className="w-3.5 h-3.5 inline mr-0.5" /> Review Feedback
                             </button>
                           )}
-                          {st.manual_cert_id && st.manual_cert_delivery === 'pending' && (
-                            <button onClick={() => deliverSingle(st.manual_cert_id)} className="rounded p-1.5 text-emerald-700 hover:bg-emerald-50" title="Send Certificate Email">
-                              <Send className="w-4 h-4" />
-                            </button>
+                          {st.cert_pdf_url && (
+                            <a href={st.cert_pdf_url} download={st.cert_filename || undefined} className="inline-flex rounded p-1.5 text-emerald-700 hover:bg-emerald-50" title="Download Certificate PDF">
+                              <ExternalLink className="w-4 h-4" />
+                            </a>
                           )}
-                          {st.manual_cert_id && st.manual_cert_delivery === 'failed' && (
-                            <button onClick={() => retryFailed(st.manual_cert_id)} className="rounded p-1.5 text-amber-700 hover:bg-amber-50" title="Retry Failed Email">
+                          {st.issued_cert_id && st.cert_email_status === 'failed' && (
+                            <button onClick={() => retryCertEmail(st.issued_cert_id)} className="rounded p-1.5 text-amber-700 hover:bg-amber-50" title="Retry Email">
                               <RefreshCw className="w-4 h-4" />
                             </button>
                           )}
@@ -284,26 +239,53 @@ export const PostEventPanel: React.FC<Props> = ({ events, onRefreshEvents, toast
               </tbody>
             </table>
           </div>
-          {data.summary.certsFailed > 0 && (
-            <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-2 text-xs text-rose-800 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>Some email deliveries failed. Click the Retry icon on each row or use "Send All Pending Emails".</span>
-            </div>
-          )}
         </>
       )}
 
-      {previewUrl && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl h-[86vh] flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-3 border-b border-slate-200">
-              <h3 className="font-bold text-[#1B365D] text-sm">Original Uploaded Certificate PDF — {previewTitle}</h3>
-              <button onClick={() => setPreviewUrl(null)} className="su-btn-secondary text-xs py-1.5">Close</button>
+      {/* Feedback & Photo Review Modal */}
+      <Modal
+        open={Boolean(reviewTarget)}
+        onClose={() => setReviewTarget(null)}
+        title={`Review Feedback – ${reviewTarget?.full_name || ''}`}
+        subtitle={reviewTarget ? `${reviewTarget.prn_number} • ${reviewTarget.rating}/5 ★ • ${data?.event?.title}` : ''}
+        maxWidth="max-w-xl"
+      >
+        {reviewTarget && (
+          <div className="space-y-4 text-xs">
+            <div className="space-y-2 rounded-xl bg-slate-50 border border-slate-200 p-4">
+              <p><strong>What they learned:</strong> {reviewTarget.what_learned || '—'}</p>
+              <p><strong>What they liked:</strong> {reviewTarget.what_liked || '—'}</p>
+              <p><strong>Suggestions:</strong> {reviewTarget.suggestions || '—'}</p>
+              <p><strong>Additional comments:</strong> {reviewTarget.comments || '—'}</p>
             </div>
-            <iframe src={previewUrl} title="Original Certificate Preview" className="flex-1 w-full bg-slate-100" />
+            {reviewTarget.photo_url ? (
+              <img src={reviewTarget.photo_url} alt="Optional student photo" className="w-full max-h-60 object-contain rounded-xl border border-slate-200 bg-slate-50" />
+            ) : (
+              <p className="text-slate-500 italic">No optional photo uploaded (does not block approval or certificate issuance).</p>
+            )}
+            <div>
+              <label className="font-semibold text-slate-700 block mb-1">Admin Remark / Reason</label>
+              <textarea rows={2} value={reviewNote} onChange={(e) => setReviewNote(e.target.value)} className="su-input text-xs" placeholder="Optional note for student" />
+            </div>
+            <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200">
+              <button disabled={busy} onClick={() => handleReview(reviewTarget.feedback_id, 'approved')} className="su-btn-primary text-xs py-2 bg-emerald-700 hover:bg-emerald-800 flex-1">
+                <CheckCircle2 className="w-4 h-4" /> Approve & Issue Certificate
+              </button>
+              <button disabled={busy} onClick={() => handleReview(reviewTarget.feedback_id, 'resubmission_requested')} className="su-btn-secondary text-xs py-2 text-amber-800 border-amber-200">
+                <RotateCcw className="w-3.5 h-3.5" /> Request Resubmit
+              </button>
+              <button disabled={busy} onClick={() => handleReview(reviewTarget.feedback_id, 'rejected')} className="su-btn-secondary text-xs py-2 text-rose-700 border-rose-200">
+                <XCircle className="w-3.5 h-3.5" /> Reject
+              </button>
+              {reviewTarget.feedback_status !== 'pending_review' && (
+                <button disabled={busy} onClick={() => handleReview(reviewTarget.feedback_id, 'reopen')} className="su-btn-secondary text-xs py-2">
+                  Reopen
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
     </div>
   );
 };

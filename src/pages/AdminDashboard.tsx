@@ -26,6 +26,7 @@ import { AccountManagementPanel } from './admin/AccountManagementPanel';
 import { PostEventPanel } from './admin/PostEventPanel';
 import { CoordinatorsPanel } from './admin/CoordinatorsPanel';
 import { ExperiencesPanel } from './admin/ExperiencesPanel';
+import { RegistrationApprovalPanel } from './admin/RegistrationApprovalPanel';
 
 type AdminTab =
   | 'analytics'
@@ -208,40 +209,7 @@ export const AdminDashboard: React.FC = () => {
                 <ReportsPanel branches={branches} categories={meta?.categories || []} academicYears={meta?.academicYears || ['2025-26', '2026-27']} events={events} toast={toast} />
               )}
               {tab === 'registrations' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <h2 className="text-base font-bold text-[#1B365D]">Event Registrations ({filteredRegs.length})</h2>
-                    <input value={regSearch} onChange={(e) => setRegSearch(e.target.value)} placeholder="Search student, PRN, or event…" className="su-input w-full sm:w-72 text-xs" />
-                  </div>
-                  <div className="su-card overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-slate-50 font-bold uppercase text-slate-500 border-b border-slate-200">
-                        <tr>
-                          <th className="px-4 py-3">Student / PRN</th>
-                          <th className="px-4 py-3">Branch / Sem</th>
-                          <th className="px-4 py-3">Event</th>
-                          <th className="px-4 py-3">Attendance</th>
-                          <th className="px-4 py-3 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredRegs.slice(0, 80).map((r) => (
-                          <tr key={r.id} className="hover:bg-slate-50/70">
-                            <td className="px-4 py-2.5"><strong>{r.student_name}</strong><span className="block font-mono text-slate-500">{r.prn}</span></td>
-                            <td className="px-4 py-2.5">{r.branch_code} • Sem {r.semester}</td>
-                            <td className="px-4 py-2.5 font-medium text-slate-800">{r.event_title}</td>
-                            <td className="px-4 py-2.5"><StatusBadge status={r.attendance_status} /></td>
-                            <td className="px-4 py-2.5 text-right">
-                              <button onClick={() => cancelRegistration(r.id)} className="text-rose-700 hover:bg-rose-50 p-1 rounded" title="Remove registration">
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <RegistrationApprovalPanel events={events} toast={toast} />
               )}
             </>
           )}

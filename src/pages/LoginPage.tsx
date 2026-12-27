@@ -65,11 +65,11 @@ export const LoginPage: React.FC = () => {
             <div className="flex items-start gap-2">
               <Mail className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
               <span>
-                <strong>Students do not need an account or password!</strong> Register separately per event using Email OTP.
+                <strong>Students do not need an account, password, or OTP!</strong> Register per event and check your Pass, Feedback & Certificate with your PRN.
               </span>
             </div>
             <Link to="/my-pass" className="shrink-0 font-bold text-[#1B365D] hover:underline inline-flex items-center gap-1">
-              My Event Pass <ArrowRight className="w-3.5 h-3.5" />
+              Event Pass <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
 
@@ -118,7 +118,7 @@ export const LoginPage: React.FC = () => {
           <p className="mt-5 text-center text-xs text-slate-600">
             Looking to register for an event as a student?{' '}
             <Link to="/events" className="font-bold text-[#1B365D] hover:text-[#D97706] hover:underline">
-              Browse Events & Register via Email OTP
+              Browse Events & Register Now
             </Link>
           </p>
         </div>

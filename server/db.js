@@ -375,6 +375,84 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_exp_sub_event ON experience_submissions(event_id);
   `);
 
+  const erCols = new Set(db.prepare('PRAGMA table_info(event_registrations)').all().map((c) => c.name));
+  const erMigrations = [
+    ['approval_status', "ALTER TABLE event_registrations ADD COLUMN approval_status TEXT NOT NULL DEFAULT 'pending_approval'"],
+    ['pass_id', 'ALTER TABLE event_registrations ADD COLUMN pass_id TEXT'],
+    ['pass_email_status', "ALTER TABLE event_registrations ADD COLUMN pass_email_status TEXT NOT NULL DEFAULT 'pending'"],
+    ['pass_email_attempts', 'ALTER TABLE event_registrations ADD COLUMN pass_email_attempts INTEGER NOT NULL DEFAULT 0'],
+    ['pass_email_sent_at', 'ALTER TABLE event_registrations ADD COLUMN pass_email_sent_at TEXT'],
+    ['pass_email_error', "ALTER TABLE event_registrations ADD COLUMN pass_email_error TEXT NOT NULL DEFAULT ''"],
+    ['reviewed_by', 'ALTER TABLE event_registrations ADD COLUMN reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+    ['reviewed_at', 'ALTER TABLE event_registrations ADD COLUMN reviewed_at TEXT'],
+    ['review_note', "ALTER TABLE event_registrations ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [col, sql] of erMigrations) {
+    if (!erCols.has(col)) db.exec(sql);
+  }
+  // Ensure existing seeded/confirmed records remain approved with a pass_id
+  db.exec(`UPDATE event_registrations SET approval_status = 'approved' WHERE registration_status = 'confirmed' AND (approval_status IS NULL OR approval_status = 'pending_approval') AND pass_id IS NULL AND reviewed_at IS NULL AND id <= 88`);
+  db.exec(`UPDATE event_registrations SET pass_id = 'PASS-' || registration_code WHERE approval_status = 'approved' AND pass_id IS NULL`);
+
+  const fbCols = new Set(db.prepare('PRAGMA table_info(event_feedback)').all().map((c) => c.name));
+  const fbMigrations = [
+    ['what_learned', "ALTER TABLE event_feedback ADD COLUMN what_learned TEXT NOT NULL DEFAULT ''"],
+    ['what_liked', "ALTER TABLE event_feedback ADD COLUMN what_liked TEXT NOT NULL DEFAULT ''"],
+    ['suggestions', "ALTER TABLE event_feedback ADD COLUMN suggestions TEXT NOT NULL DEFAULT ''"],
+    ['photo_url', 'ALTER TABLE event_feedback ADD COLUMN photo_url TEXT'],
+    ['status', "ALTER TABLE event_feedback ADD COLUMN status TEXT NOT NULL DEFAULT 'pending_review'"],
+    ['review_note', "ALTER TABLE event_feedback ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"],
+    ['reviewed_by', 'ALTER TABLE event_feedback ADD COLUMN reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+    ['reviewed_at', 'ALTER TABLE event_feedback ADD COLUMN reviewed_at TEXT'],
+    ['updated_at', "ALTER TABLE event_feedback ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [col, sql] of fbMigrations) {
+    if (!fbCols.has(col)) db.exec(sql);
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS email_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+      event_registration_id INTEGER REFERENCES event_registrations(id) ON DELETE CASCADE,
+      prn_number TEXT NOT NULL,
+      recipient_email TEXT NOT NULL,
+      notification_type TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body TEXT NOT NULL,
+      attachment_url TEXT,
+      status TEXT NOT NULL CHECK(status IN ('pending', 'sent', 'failed')) DEFAULT 'sent',
+      attempts INTEGER NOT NULL DEFAULT 1,
+      last_error TEXT NOT NULL DEFAULT '',
+      sent_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS issued_certificates_v2 (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      certificate_code TEXT NOT NULL UNIQUE,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      event_registration_id INTEGER NOT NULL UNIQUE REFERENCES event_registrations(id) ON DELETE CASCADE,
+      prn_number TEXT NOT NULL,
+      student_name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      template_id INTEGER REFERENCES certificate_templates(id) ON DELETE SET NULL,
+      pdf_url TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      email_status TEXT NOT NULL CHECK(email_status IN ('pending', 'sent', 'failed')) DEFAULT 'pending',
+      email_attempts INTEGER NOT NULL DEFAULT 0,
+      email_sent_at TEXT,
+      email_error TEXT NOT NULL DEFAULT '',
+      issued_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      issued_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_er_pass_id_unique ON event_registrations(pass_id) WHERE pass_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_email_notif_reg ON email_notifications(event_registration_id);
+    CREATE INDEX IF NOT EXISTS idx_issued_v2_event ON issued_certificates_v2(event_id);
+    CREATE INDEX IF NOT EXISTS idx_issued_v2_prn ON issued_certificates_v2(prn_number);
+  `);
+
   // Safe idempotent migrations for certificates table
   const certCols = new Set(db.prepare('PRAGMA table_info(certificates)').all().map((c) => c.name));
   const certMigrations = [

@@ -284,28 +284,62 @@ app.get('/api/meta', (_req, res) => {
   });
 });
 
-// Public certificate verification
+// Public certificate verification (PRIVACY-SAFE: never exposes email or mobile!)
 app.get('/api/certificates/verify/:code', (req, res) => {
   const code = String(req.params.code || '').trim().toUpperCase();
+  const v2 = db
+    .prepare(
+      `SELECT ic.certificate_code, ic.student_name, ic.issued_at, e.title as event_title,
+              e.category as event_category, e.event_date, e.venue
+       FROM issued_certificates_v2 ic
+       JOIN events e ON e.id = ic.event_id
+       WHERE UPPER(ic.certificate_code) = ?`
+    )
+    .get(code);
+  if (v2) {
+    return res.json({
+      verified: true,
+      certificate: {
+        certificate_code: v2.certificate_code,
+        student_name: v2.student_name,
+        event_title: v2.event_title,
+        event_category: v2.event_category,
+        event_date: v2.event_date,
+        venue: v2.venue,
+        issuing_institution: 'Sanjivani University',
+        issued_at: v2.issued_at,
+        status: 'Verified',
+      },
+    });
+  }
+
   const cert = db
     .prepare(
-      `SELECT c.*, e.title as event_title, e.category as event_category, e.event_date, e.venue,
-              e.certificate_signatory_name, e.certificate_signatory_title, e.certificate_template_url,
-              u.full_name as student_name, u.prn, u.department, u.programme, u.academic_year, u.semester,
-              b.name as branch_name, b.code as branch_code,
-              iss.full_name as issued_by_name
+      `SELECT c.certificate_code, c.issued_at, e.title as event_title, e.category as event_category,
+              e.event_date, e.venue, u.full_name as student_name
        FROM certificates c
        JOIN events e ON e.id = c.event_id
        JOIN users u ON u.id = c.student_id
-       LEFT JOIN branches b ON b.id = u.branch_id
-       LEFT JOIN users iss ON iss.id = c.issued_by
        WHERE UPPER(c.certificate_code) = ? AND c.status = 'approved'`
     )
     .get(code);
   if (!cert) {
-    return res.status(404).json({ error: 'No approved certificate found with this verification code.' });
+    return res.status(404).json({ error: 'No valid issued certificate found with this verification code.' });
   }
-  res.json({ verified: true, certificate: cert });
+  res.json({
+    verified: true,
+    certificate: {
+      certificate_code: cert.certificate_code,
+      student_name: cert.student_name,
+      event_title: cert.event_title,
+      event_category: cert.event_category,
+      event_date: cert.event_date,
+      venue: cert.venue,
+      issuing_institution: 'Sanjivani University',
+      issued_at: cert.issued_at,
+      status: 'Verified',
+    },
+  });
 });
 
 // ========================
@@ -902,6 +936,474 @@ app.post('/api/student/certificates/request', requireAuth, (req, res) => {
 });
 
 // ========================
+// NO-OTP DIRECT REGISTRATION, ADMIN APPROVAL, AUTO PASS & POST-EVENT WORKFLOW
+// ========================
+function logEmailNotification({ eventId, regId, prn, email, type, subject, body, attachmentUrl = null, status = 'sent', error = '' }) {
+  const sentAt = status === 'sent' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null;
+  const ins = db
+    .prepare(
+      `INSERT INTO email_notifications (event_id, event_registration_id, prn_number, recipient_email, notification_type, subject, body, attachment_url, status, attempts, last_error, sent_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    )
+    .run(eventId ?? null, regId ?? null, prn, email, type, subject, body, attachmentUrl, status, error, sentAt);
+  return Number(ins.lastInsertRowid);
+}
+
+function requirePostEventSession(req, res, next) {
+  const raw = String(req.headers['x-post-event-token'] || '').trim() || extractToken(req);
+  if (!raw) return res.status(401).json({ error: 'Please verify your PRN and registered email to continue.' });
+  const payload = verifyToken(raw);
+  if (!payload || payload.purpose !== 'post_event_prn' || !payload.prn) {
+    return res.status(401).json({ error: 'Post-event session expired. Please sign in again with your PRN and registered email.' });
+  }
+  req.postEventPrn = String(payload.prn).toUpperCase();
+  next();
+}
+
+app.post('/api/registrations/direct', (req, res) => {
+  const {
+    event_id,
+    full_name,
+    prn_number,
+    department = 'College of Engineering',
+    branch,
+    email,
+    mobile,
+    academic_year = '2026-27',
+  } = req.body || {};
+
+  const eventId = Number(event_id);
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+  if (!event || event.status !== 'published') {
+    return res.status(404).json({ error: 'Selected event is not currently open for registration.' });
+  }
+  if (!full_name?.trim()) return res.status(400).json({ error: 'Full Name is required.' });
+  if (!prn_number?.trim()) return res.status(400).json({ error: 'PRN Number is required.' });
+  if (!branch?.trim()) return res.status(400).json({ error: 'Branch is required.' });
+  if (!email?.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+    return res.status(400).json({ error: 'Valid Email Address is required.' });
+  }
+  if (!mobile?.trim() || !/^\d{10}$/.test(String(mobile).trim())) {
+    return res.status(400).json({ error: 'Valid 10-digit Mobile Number is required.' });
+  }
+
+  const cleanPrn = String(prn_number).trim().toUpperCase();
+  const cleanEmail = String(email).trim().toLowerCase();
+
+  const dup = db
+    .prepare('SELECT id, registration_code, approval_status FROM event_registrations WHERE event_id = ? AND UPPER(prn_number) = ?')
+    .get(eventId, cleanPrn);
+  if (dup) {
+    return res.status(409).json({
+      error: `PRN ${cleanPrn} is already registered for "${event.title}" (ID: ${dup.registration_code}, Status: ${dup.approval_status.replace(/_/g, ' ')}).`,
+    });
+  }
+
+  const regCode = generateEventRegCode();
+  const tempToken = `PENDING-${eventId}-${cleanPrn}-${Date.now().toString(36).toUpperCase()}`;
+  const ins = db
+    .prepare(
+      `INSERT INTO event_registrations (
+        registration_code, event_id, full_name, prn_number, email, contact_number,
+        department, branch, academic_year, qr_token, registration_status, approval_status, attendance_status, pass_email_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', 'pending_approval', 'pending', 'pending')`
+    )
+    .run(
+      regCode, eventId, full_name.trim(), cleanPrn, cleanEmail, String(mobile).trim(),
+      String(department || 'College of Engineering').trim(), String(branch).trim(), String(academic_year || '2026-27').trim(),
+      tempToken
+    );
+
+  res.status(201).json({
+    success: true,
+    message: 'Registration submitted successfully. Waiting for admin approval.',
+    registration: db.prepare('SELECT id, registration_code, event_id, full_name, prn_number, email, department, branch, approval_status, attendance_status, created_at FROM event_registrations WHERE id = ?').get(Number(ins.lastInsertRowid)),
+  });
+});
+
+app.get('/api/admin/event-registrations', requireAuth, requireRole('admin'), (req, res) => {
+  const { search, event_id, approval_status, department } = req.query;
+  const where = ['1=1'];
+  const params = [];
+  if (search?.trim()) {
+    const q = `%${search.trim()}%`;
+    where.push('(er.full_name LIKE ? OR er.prn_number LIKE ? OR er.email LIKE ? OR e.title LIKE ? OR er.department LIKE ?)');
+    params.push(q, q, q, q, q);
+  }
+  if (event_id && event_id !== 'all') {
+    where.push('er.event_id = ?');
+    params.push(Number(event_id));
+  }
+  if (approval_status && approval_status !== 'all') {
+    where.push('er.approval_status = ?');
+    params.push(approval_status);
+  }
+  if (department && department !== 'all') {
+    where.push('er.department = ?');
+    params.push(department);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT er.*, e.title as event_title, e.event_date, e.venue, e.category,
+              rv.full_name as reviewed_by_name
+       FROM event_registrations er
+       JOIN events e ON e.id = er.event_id
+       LEFT JOIN users rv ON rv.id = er.reviewed_by
+       WHERE ${where.join(' AND ')}
+       ORDER BY CASE er.approval_status WHEN 'pending_approval' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, er.created_at DESC`
+    )
+    .all(...params);
+
+  const summary = {
+    total: db.prepare('SELECT COUNT(*) as c FROM event_registrations').get().c,
+    pendingApproval: db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status = 'pending_approval'").get().c,
+    approved: db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status = 'approved'").get().c,
+    rejected: db.prepare("SELECT COUNT(*) as c FROM event_registrations WHERE approval_status = 'rejected'").get().c,
+  };
+
+  res.json({ registrations: rows, summary });
+});
+
+app.post('/api/admin/event-registrations/:id/approve', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const reg = db
+    .prepare('SELECT er.*, e.title as event_title, e.event_date, e.venue FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
+    .get(id);
+  if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+
+  const passId = reg.pass_id || `PASS-${reg.registration_code}`;
+  const qrToken = reg.qr_token && !reg.qr_token.startsWith('PENDING-')
+    ? reg.qr_token
+    : generateQrToken(reg.event_id, reg.id);
+
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    `UPDATE event_registrations
+     SET approval_status = 'approved', registration_status = 'confirmed', pass_id = ?, qr_token = ?,
+         pass_email_status = 'sent', pass_email_attempts = pass_email_attempts + 1, pass_email_sent_at = ?,
+         reviewed_by = ?, reviewed_at = ?, review_note = ?
+     WHERE id = ?`
+  ).run(passId, qrToken, ts, req.user.id, ts, String(req.body?.note || 'Approved by admin.').trim(), id);
+
+  logEmailNotification({
+    eventId: reg.event_id,
+    regId: reg.id,
+    prn: reg.prn_number,
+    email: reg.email,
+    type: 'registration_approved_pass',
+    subject: `Your Event Pass – ${reg.event_title} | Sanjivani University`,
+    body: `Dear ${reg.full_name},\n\nYour registration for ${reg.event_title} (${reg.event_date} at ${reg.venue}) has been approved.\n\nPass ID: ${passId}\nPRN: ${reg.prn_number}\n\nRegards,\nEventSphere – Sanjivani University`,
+    status: 'sent',
+  });
+
+  res.json({
+    success: true,
+    pass_id: passId,
+    qr_token: qrToken,
+    pass_email_status: 'sent',
+    simulated_email: true,
+    registration: db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(id),
+  });
+});
+
+app.post('/api/admin/event-registrations/:id/reject', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const note = String(req.body?.note || 'Registration rejected by administrator.').trim();
+  const reg = db
+    .prepare('SELECT er.*, e.title as event_title FROM event_registrations er JOIN events e ON e.id = er.event_id WHERE er.id = ?')
+    .get(id);
+  if (!reg) return res.status(404).json({ error: 'Registration not found.' });
+
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    `UPDATE event_registrations SET approval_status = 'rejected', registration_status = 'cancelled',
+     reviewed_by = ?, reviewed_at = ?, review_note = ? WHERE id = ?`
+  ).run(req.user.id, ts, note, id);
+
+  logEmailNotification({
+    eventId: reg.event_id,
+    regId: reg.id,
+    prn: reg.prn_number,
+    email: reg.email,
+    type: 'registration_rejected',
+    subject: `Registration Update – ${reg.event_title} | Sanjivani University`,
+    body: `Dear ${reg.full_name},\n\nYour registration for ${reg.event_title} was not approved.\nReason: ${note}\n\nRegards,\nEventSphere – Sanjivani University`,
+    status: 'sent',
+  });
+  res.json({ success: true });
+});
+
+app.post('/api/admin/event-registrations/:id/retry-email', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const reg = db.prepare('SELECT * FROM event_registrations WHERE id = ?').get(id);
+  if (!reg || reg.approval_status !== 'approved') return res.status(400).json({ error: 'Only approved registrations can resend passes.' });
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    "UPDATE event_registrations SET pass_email_status = 'sent', pass_email_attempts = pass_email_attempts + 1, pass_email_sent_at = ?, pass_email_error = '' WHERE id = ?"
+  ).run(ts, id);
+  res.json({ success: true, pass_email_status: 'sent', pass_email_sent_at: ts });
+});
+
+app.post('/api/post-event/login', (req, res) => {
+  const prn = String(req.body?.prn_number || '').trim().toUpperCase();
+  const verifyValue = String(req.body?.email_or_mobile || req.body?.email || '').trim().toLowerCase();
+  if (!prn || !verifyValue) {
+    return res.status(400).json({ error: 'Enter your PRN Number and the registered Email Address (or 10-digit Mobile) used during event registration.' });
+  }
+
+  const matches = db
+    .prepare(
+      `SELECT id, full_name, prn_number, email, department, branch
+       FROM event_registrations
+       WHERE UPPER(prn_number) = ? AND (LOWER(email) = ? OR contact_number = ?)`
+    )
+    .all(prn, verifyValue, verifyValue);
+
+  if (matches.length === 0) {
+    return res.status(401).json({ error: 'No matching event registration found for that PRN and Email/Mobile.' });
+  }
+
+  const token = signShortToken({ purpose: 'post_event_prn', prn }, 7200);
+  res.json({
+    token,
+    student: {
+      full_name: matches[0].full_name,
+      prn_number: matches[0].prn_number,
+      department: matches[0].department,
+      branch: matches[0].branch,
+    },
+  });
+});
+
+app.get('/api/post-event/my-events', requirePostEventSession, (req, res) => {
+  const prn = req.postEventPrn;
+  const registrations = db
+    .prepare(
+      `SELECT er.id, er.registration_code, er.event_id, er.full_name, er.prn_number, er.department, er.branch,
+              er.approval_status, er.pass_id, er.qr_token, er.attendance_status, er.pass_email_status, er.created_at,
+              e.title as event_title, e.category, e.event_date, e.start_time, e.end_time, e.venue, e.status as event_status,
+              ef.id as feedback_id, ef.rating, ef.what_learned, ef.what_liked, ef.suggestions, ef.comments,
+              ef.photo_url, ef.status as feedback_status, ef.review_note as feedback_review_note,
+              ic.certificate_code, ic.pdf_url as certificate_pdf_url, ic.filename as certificate_filename,
+              ic.email_status as certificate_email_status, ic.issued_at as certificate_issued_at
+       FROM event_registrations er
+       JOIN events e ON e.id = er.event_id
+       LEFT JOIN event_feedback ef ON ef.event_id = er.event_id AND ef.event_registration_id = er.id
+       LEFT JOIN issued_certificates_v2 ic ON ic.event_registration_id = er.id
+       WHERE UPPER(er.prn_number) = ?
+       ORDER BY e.event_date DESC`
+    )
+    .all(prn);
+
+  res.json({ prn, registrations });
+});
+
+app.post('/api/post-event/feedback', requirePostEventSession, uploadParticipationPhoto.single('photo'), (req, res) => {
+  const regId = Number(req.body?.event_registration_id);
+  const reg = db
+    .prepare('SELECT * FROM event_registrations WHERE id = ? AND UPPER(prn_number) = ?')
+    .get(regId, req.postEventPrn);
+  if (!reg) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(404).json({ error: 'Event registration not found for your PRN.' });
+  }
+  if (reg.approval_status !== 'approved' || reg.attendance_status !== 'present') {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(403).json({ error: 'Only approved students marked Present can submit post-event feedback.' });
+  }
+
+  const rating = Number(req.body?.rating);
+  if (!rating || rating < 1 || rating > 5) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(400).json({ error: 'Overall Event Experience rating (1–5 stars) is required.' });
+  }
+
+  const existing = db
+    .prepare('SELECT * FROM event_feedback WHERE event_id = ? AND event_registration_id = ?')
+    .get(reg.event_id, reg.id);
+  if (existing && !['resubmission_requested'].includes(existing.status)) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(409).json({ error: 'Feedback has already been submitted for this event.' });
+  }
+
+  const photoUrl = req.file ? `/api/files/photos/${req.file.filename}` : (existing?.photo_url || null);
+  const whatLearned = String(req.body?.what_learned || '').trim().slice(0, 1000);
+  const whatLiked = String(req.body?.what_liked || '').trim().slice(0, 1000);
+  const suggestions = String(req.body?.suggestions || '').trim().slice(0, 1000);
+  const comments = String(req.body?.comments || '').trim().slice(0, 1000);
+
+  if (existing) {
+    db.prepare(
+      `UPDATE event_feedback SET rating=?, what_learned=?, what_liked=?, suggestions=?, comments=?, photo_url=?, status='pending_review', review_note='', updated_at=datetime('now') WHERE id=?`
+    ).run(rating, whatLearned, whatLiked, suggestions, comments, photoUrl, existing.id);
+  } else {
+    db.prepare(
+      `INSERT INTO event_feedback (event_id, event_registration_id, rating, what_learned, what_liked, suggestions, comments, photo_url, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', datetime('now'))`
+    ).run(reg.event_id, reg.id, rating, whatLearned, whatLiked, suggestions, comments, photoUrl);
+  }
+
+  res.status(201).json({
+    success: true,
+    message: 'Your feedback has been submitted successfully. Waiting for admin approval.',
+  });
+});
+
+app.get('/api/admin/post-event-v2/:eventId', requireAuth, requireRole('admin'), (req, res) => {
+  const eventId = Number(req.params.eventId);
+  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+  if (!event) return res.status(404).json({ error: 'Event not found.' });
+
+  const students = db
+    .prepare(
+      `SELECT er.*,
+              ef.id as feedback_id, ef.rating, ef.what_learned, ef.what_liked, ef.suggestions,
+              ef.comments, ef.photo_url, ef.status as feedback_status, ef.review_note as feedback_review_note,
+              ic.id as issued_cert_id, ic.certificate_code, ic.pdf_url as cert_pdf_url, ic.filename as cert_filename,
+              ic.email_status as cert_email_status, ic.email_sent_at as cert_email_sent_at, ic.email_error as cert_email_error
+       FROM event_registrations er
+       LEFT JOIN event_feedback ef ON ef.event_id = er.event_id AND ef.event_registration_id = er.id
+       LEFT JOIN issued_certificates_v2 ic ON ic.event_registration_id = er.id
+       WHERE er.event_id = ?
+       ORDER BY CASE er.attendance_status WHEN 'present' THEN 0 ELSE 1 END, er.full_name ASC`
+    )
+    .all(eventId);
+
+  const summary = {
+    totalRegistered: students.length,
+    present: students.filter((s) => s.attendance_status === 'present').length,
+    absent: students.filter((s) => s.attendance_status === 'absent').length,
+    feedbackSubmitted: students.filter((s) => Boolean(s.feedback_id)).length,
+    feedbackPending: students.filter((s) => s.feedback_status === 'pending_review').length,
+    feedbackApproved: students.filter((s) => s.feedback_status === 'approved').length,
+    feedbackRejected: students.filter((s) => s.feedback_status === 'rejected').length,
+    photosUploaded: students.filter((s) => Boolean(s.photo_url)).length,
+    certsGenerated: students.filter((s) => Boolean(s.issued_cert_id)).length,
+    certsSent: students.filter((s) => s.cert_email_status === 'sent').length,
+    certsFailed: students.filter((s) => s.cert_email_status === 'failed').length,
+  };
+
+  res.json({ event, summary, students });
+});
+
+app.post('/api/admin/feedback/:id/review', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const fbId = Number(req.params.id);
+    const { action, review_note = '' } = req.body || {};
+    if (!['approved', 'rejected', 'resubmission_requested', 'reopen'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid review action.' });
+    }
+
+    const fb = db
+      .prepare(
+        `SELECT ef.*, er.id as reg_id, er.full_name, er.prn_number, er.email, er.department, er.branch,
+                er.attendance_status, e.title as event_title, e.event_date
+         FROM event_feedback ef
+         JOIN event_registrations er ON er.id = ef.event_registration_id
+         JOIN events e ON e.id = ef.event_id
+         WHERE ef.id = ?`
+      )
+      .get(fbId);
+    if (!fb) return res.status(404).json({ error: 'Feedback submission not found.' });
+
+    const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    if (action === 'reopen') {
+      db.prepare("UPDATE event_feedback SET status = 'resubmission_requested', review_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?")
+        .run(review_note || 'Reopened by admin for updates.', req.user.id, ts, fbId);
+      return res.json({ success: true, status: 'resubmission_requested' });
+    }
+
+    db.prepare('UPDATE event_feedback SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
+      .run(action, review_note.trim(), req.user.id, ts, fbId);
+
+    if (action !== 'approved') {
+      return res.json({ success: true, status: action });
+    }
+
+    let issued = db
+      .prepare('SELECT * FROM issued_certificates_v2 WHERE event_registration_id = ?')
+      .get(fb.reg_id);
+
+    if (!issued) {
+      let tpl = getTemplateForEvent(fb.event_id);
+      if (!tpl) {
+        tpl = db.prepare("SELECT * FROM certificate_templates WHERE status != 'archived' ORDER BY id ASC LIMIT 1").get();
+      }
+      const certCode = generateCertCode(fb.event_id, fb.reg_id);
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const verifyUrl = `${origin}/verify-certificate?code=${encodeURIComponent(certCode)}`;
+      const dataMap = {
+        STUDENT_NAME: fb.full_name,
+        PRN_NUMBER: fb.prn_number,
+        DEPARTMENT: fb.department || 'Department of Integrated B.Tech',
+        BRANCH: fb.branch || 'Integrated B.Tech',
+        PROGRAMME: 'Integrated B.Tech',
+        EVENT_NAME: fb.event_title,
+        EVENT_DATE: fb.event_date,
+        CERTIFICATE_ID: certCode,
+        ISSUE_DATE: new Date().toISOString().slice(0, 10),
+        UNIVERSITY_NAME: 'Sanjivani University',
+      };
+      const pdfBytes = await generateCertificatePdfBytes({ template: tpl, dataMap, verifyUrl });
+      const filename = buildCertificateFilename(fb.full_name, fb.event_title);
+      const pdfUrl = saveGeneratedPdf(filename, pdfBytes);
+
+      const ins = db
+        .prepare(
+          `INSERT INTO issued_certificates_v2 (
+            certificate_code, event_id, event_registration_id, prn_number, student_name, email,
+            template_id, pdf_url, filename, email_status, email_attempts, email_sent_at, issued_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent', 1, ?, ?)`
+        )
+        .run(certCode, fb.event_id, fb.reg_id, fb.prn_number, fb.full_name, fb.email, tpl?.id || null, pdfUrl, filename, ts, req.user.id);
+      issued = db.prepare('SELECT * FROM issued_certificates_v2 WHERE id = ?').get(Number(ins.lastInsertRowid));
+
+      const subject = `Your Event Certificate – ${fb.event_title} | Sanjivani University`;
+      const body = `Dear ${fb.full_name},\n\nYour feedback for ${fb.event_title} has been reviewed and approved.\n\nThank you for participating in the event organized by Sanjivani University.\n\nYour personalized participation certificate has been generated successfully. Please find your certificate attached to this email.\n\nCertificate ID: ${certCode}\n\nRegards,\nEventSphere – Sanjivani University`;
+
+      logEmailNotification({
+        eventId: fb.event_id,
+        regId: fb.reg_id,
+        prn: fb.prn_number,
+        email: fb.email,
+        type: 'feedback_approved_certificate',
+        subject,
+        body,
+        attachmentUrl: pdfUrl,
+        status: 'sent',
+      });
+    }
+
+    res.json({
+      success: true,
+      status: 'approved',
+      certificate: issued,
+      simulated_email: true,
+    });
+  } catch (err) {
+    console.error('Feedback review/auto-cert error:', err);
+    res.status(500).json({ error: err.message || 'Failed to approve feedback and generate certificate.' });
+  }
+});
+
+app.post('/api/admin/issued-certificates/:id/retry-email', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const c = db.prepare('SELECT * FROM issued_certificates_v2 WHERE id = ?').get(id);
+  if (!c) return res.status(404).json({ error: 'Issued certificate not found.' });
+  const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(
+    "UPDATE issued_certificates_v2 SET email_status = 'sent', email_attempts = email_attempts + 1, email_sent_at = ?, email_error = '' WHERE id = ?"
+  ).run(ts, id);
+  res.json({ success: true, email_status: 'sent', email_sent_at: ts });
+});
+
+app.get('/api/admin/email-notifications', requireAuth, requireRole('admin'), (_req, res) => {
+  const notifications = db.prepare('SELECT * FROM email_notifications ORDER BY created_at DESC LIMIT 100').all();
+  res.json({ notifications });
+});
+
+// ========================
 // SECTION 14: EVENT-WISE STUDENT REGISTRATION WITH EMAIL OTP
 // (NO PERMANENT STUDENT ACCOUNTS / PASSWORDS)
 // ========================
@@ -1399,6 +1901,11 @@ app.post('/api/attendance/verify-qr', requireAuth, (req, res) => {
 
   if (!evReg) {
     return res.status(404).json({ error: 'Invalid QR entry pass or cancelled registration.' });
+  }
+  if (evReg.approval_status && evReg.approval_status !== 'approved') {
+    return res.status(403).json({
+      error: `Pass is not valid yet: registration for ${evReg.full_name} (${evReg.prn_number}) is "${evReg.approval_status.replace(/_/g, ' ')}". Only Admin-Approved passes can be scanned.`,
+    });
   }
   if (req.user.role !== 'admin' && !isCoordinatorForEvent(req.user.id, evReg.event_id)) {
     return res.status(403).json({ error: 'You are not assigned as coordinator for this event.' });

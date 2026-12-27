@@ -103,14 +103,14 @@ export const LandingPage: React.FC = () => {
                   to="/events"
                   className="su-btn-accent px-6 py-3 text-sm shadow-lg shadow-amber-900/20"
                 >
-                  Browse & Register (Email OTP)
+                  Browse & Register for Events
                   <ArrowRight className="w-4 h-4" />
                 </Link>
                 <Link
                   to="/my-pass"
                   className="inline-flex items-center justify-center gap-2 rounded-lg bg-white text-[#1B365D] hover:bg-slate-100 px-6 py-3 text-sm font-bold transition-colors"
                 >
-                  My Event Pass (OTP)
+                  Event Pass & Post-Event
                 </Link>
                 <Link
                   to={portalLink}

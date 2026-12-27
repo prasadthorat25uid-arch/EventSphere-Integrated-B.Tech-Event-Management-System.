@@ -133,7 +133,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               <>
                 <Link to="/my-pass" className="su-btn-secondary py-2 text-xs">
                   <QrCode className="w-3.5 h-3.5" />
-                  Event Pass (OTP)
+                  Event Pass & Post-Event
                 </Link>
                 <Link to="/login" className="su-btn-primary py-2 text-xs">
                   <LogIn className="w-3.5 h-3.5" />
@@ -184,7 +184,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               ) : (
                 <>
                   <Link to="/my-pass" onClick={() => setMenuOpen(false)} className="su-btn-secondary w-full">
-                    My Event Pass (OTP)
+                    My Event Pass & Post-Event
                   </Link>
                   <Link to="/login" onClick={() => setMenuOpen(false)} className="su-btn-primary w-full">
                     Staff Login
