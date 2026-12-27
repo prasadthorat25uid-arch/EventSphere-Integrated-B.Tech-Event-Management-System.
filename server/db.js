@@ -364,20 +364,6 @@ export function initDatabase() {
     );
   `);
 
-  // Safe idempotent migrations for manual_certificates (WhatsApp Certificate Delivery)
-  const mcCols = new Set(db.prepare('PRAGMA table_info(manual_certificates)').all().map((c) => c.name));
-  const mcMigrations = [
-    ['file_path', "ALTER TABLE manual_certificates ADD COLUMN file_path TEXT NOT NULL DEFAULT ''"],
-    ['whatsapp_status', "ALTER TABLE manual_certificates ADD COLUMN whatsapp_status TEXT NOT NULL DEFAULT 'UPLOADED'"],
-    ['whatsapp_marked_sent_at', 'ALTER TABLE manual_certificates ADD COLUMN whatsapp_marked_sent_at TEXT'],
-    ['whatsapp_marked_sent_by', 'ALTER TABLE manual_certificates ADD COLUMN whatsapp_marked_sent_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
-    ['approved_at', 'ALTER TABLE manual_certificates ADD COLUMN approved_at TEXT'],
-    ['approved_by', 'ALTER TABLE manual_certificates ADD COLUMN approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
-  ];
-  for (const [col, sql] of mcMigrations) {
-    if (!mcCols.has(col)) db.exec(sql);
-  }
-
   // SMS Settings, SMS Delivery Logs, Login Rate Limiting & Admin Audit Logs
   db.exec(`
     CREATE TABLE IF NOT EXISTS sms_settings (
@@ -464,7 +450,23 @@ export function initDatabase() {
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(event_id, prn_number)
     );
+  `);
 
+  // Safe idempotent migrations for manual_certificates (WhatsApp Certificate Delivery)
+  const mcCols = new Set(db.prepare('PRAGMA table_info(manual_certificates)').all().map((c) => c.name));
+  const mcMigrations = [
+    ['file_path', "ALTER TABLE manual_certificates ADD COLUMN file_path TEXT NOT NULL DEFAULT ''"],
+    ['whatsapp_status', "ALTER TABLE manual_certificates ADD COLUMN whatsapp_status TEXT NOT NULL DEFAULT 'UPLOADED'"],
+    ['whatsapp_marked_sent_at', 'ALTER TABLE manual_certificates ADD COLUMN whatsapp_marked_sent_at TEXT'],
+    ['whatsapp_marked_sent_by', 'ALTER TABLE manual_certificates ADD COLUMN whatsapp_marked_sent_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+    ['approved_at', 'ALTER TABLE manual_certificates ADD COLUMN approved_at TEXT'],
+    ['approved_by', 'ALTER TABLE manual_certificates ADD COLUMN approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL'],
+  ];
+  for (const [col, sql] of mcMigrations) {
+    if (!mcCols.has(col)) db.exec(sql);
+  }
+
+  db.exec(`
     CREATE TABLE IF NOT EXISTS experience_submissions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
